@@ -1,0 +1,23 @@
+{
+    "idf.openOcdConfigs": [
+        "board/esp32s3-builtin.cfg"
+    ],
+    "idf.portWin": "COM8",
+    "idf.flashType": "UART",
+    "files.associations": {
+        "touch_bsp.h": "c",
+        "lv_demos.h": "c"
+    },
+    "idf.currentSetup": "C:\\esp\\v5.5.6\\esp-idf",
+    "idf.customExtraVars": {
+        "OPENOCD_USB_ADAPTER_LOCATION": "2-5",
+        "IDF_TARGET": "esp32s3"
+    },
+    "clangd.path": "C:\\Espressif\\tools\\esp-clangd\\esp-21.1.3_20260408\\esp-clangd\\bin\\clangd.exe",
+    "clangd.arguments": [
+      "--background-index",
+      "--query-driver=**",
+      "--compile-commands-dir=c:\\Users\\gvrit\\Desktop\\esp32\\07_LVGL_Test\\build"
+    ],
+    "idf.port": "COM5"
+}
