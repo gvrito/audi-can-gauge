@@ -2,39 +2,21 @@
 #define CANBUS_H
 
 #include <stdint.h>
-#include <stdbool.h>
 #include "driver/twai.h"
 
-
-// =======================================================
-// DASH DATA STRUCTURE
-// =======================================================
-
-typedef struct{
-    float rpm;
-    float speed;
-    float coolant_temp;
-    float oil_temp;
-    float air_temp;
-    float battery_voltage;
-    float oil_pressure;
-    float air_fuel_ratio;
-    float boost;
-    float fuel_comp;
+typedef struct {
+    float speed_kph;
+    float coolant_temp_f;
+    float oil_temp_f;
+    float oil_pressure_psi;
+    float boost_psi;
+    float air_fuel_ratio; // Wideband ADC input; VW MLB profile has no AFR signal
 } can_dash_data_t;
 
-
-// global decoded data
 extern volatile can_dash_data_t can_data;
-
-
-
-// =======================================================
-// API
-// =======================================================
 
 void canbus_init(void);
 void canbus_task(void *arg);
-void process_can_frame(uint32_t id, uint8_t *data);
+void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length);
 
 #endif

@@ -14,8 +14,8 @@ extern "C" {
 extern void ui_Screen1_screen_init(void);
 extern void ui_Screen1_screen_destroy(void);
 extern lv_obj_t *ui_Screen1;
-extern lv_obj_t *ui_boost_arc;
-extern lv_obj_t *ui_label_boost_value;
+extern lv_obj_t *ui_boost_meter;
+extern lv_meter_indicator_t *ui_boost_needle;
 extern lv_obj_t *ui_label_afr_value;
 extern lv_obj_t *ui_label_oil_pressure_value;
 extern lv_obj_t *ui_label_oil_temp_value;

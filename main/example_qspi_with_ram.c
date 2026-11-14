@@ -19,6 +19,7 @@
 #include "touch_bsp.h"
 #include "read_lcd_id_bsp.h"
 #include "cluster_app.h"
+#include "boot/boot_screen.h"
 static const char *TAG = "example";
 static SemaphoreHandle_t lvgl_mux = NULL;
 
@@ -246,7 +247,7 @@ void app_main(void)
     // user can flush pre-defined pattern to the screen before we turn on the screen or backlight
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
 
-    Touch_Init(); //Touch initialization
+    Touch_Init(); // Touch initialization
 
 #if EXAMPLE_PIN_NUM_BK_LIGHT >= 0
     ESP_LOGI(TAG, "Turn on LCD backlight");
@@ -300,7 +301,17 @@ void app_main(void)
 
     lvgl_mux = xSemaphoreCreateMutex();
     assert(lvgl_mux);
+
+    if (example_lvgl_lock(-1)) {
+        boot_screen_create();
+        boot_start();
+        lv_refr_now(disp);
+        example_lvgl_unlock();
+    }
+
     xTaskCreate(example_lvgl_port_task, "LVGL", EXAMPLE_LVGL_TASK_STACK_SIZE, NULL, EXAMPLE_LVGL_TASK_PRIORITY, NULL);
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
 
     ESP_LOGI(TAG, "Start center-cluster application");
     // Lock the mutex due to the LVGL APIs are not thread-safe

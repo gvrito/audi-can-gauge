@@ -1,12 +1,9 @@
 #include "canbus.h"
-#include "protocol_loader.h"
 
 #include "driver/twai.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
-
-#include <string.h>
 
 
 static const char *TAG = "CANBUS";
@@ -27,6 +24,8 @@ static const int can_rates[] = {
 
 #define CAN_TX GPIO_NUM_5
 #define CAN_RX GPIO_NUM_4
+#define BAR_TO_PSI 14.5037738f
+#define ATMOSPHERIC_PRESSURE_BAR 1.0f
 
 // =======================================================
 // GLOBAL DATA
@@ -34,42 +33,48 @@ static const int can_rates[] = {
 
 volatile can_dash_data_t can_data = {0};
 
-
 // =======================================================
-// CAN FRAME PROCESSOR
+// VW MLB FRAME DECODER
 // =======================================================
 
-void process_can_frame(uint32_t id, uint8_t *data){
-    protocol_detect(id);
+static uint32_t extract_little_endian(const uint8_t *data, uint8_t start_bit, uint8_t bit_length)
+{
+    uint32_t value = 0;
 
-    if(!active_protocol)
+    for (uint8_t bit = 0; bit < bit_length; bit++) {
+        uint8_t source_bit = start_bit + bit;
+        value |= (uint32_t)((data[source_bit / 8] >> (source_bit % 8)) & 1U) << bit;
+    }
+
+    return value;
+}
+
+void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
+{
+    if (data == NULL || data_length < 8) {
         return;
+    }
 
-    if(id >= CAN_ID_MAX)
-        return;
+    switch (id) {
+        case 0x100: // ESP_01: ESP_v_Signal, 0.01 km/h per bit
+            can_data.speed_kph = extract_little_endian(data, 32, 16) * 0.01f;
+            break;
 
-    can_frame_def_t *frame = frame_lookup[id];
+        case 0x107: // Motor_04: oil pressure in bar; charge pressure in bar
+            can_data.oil_pressure_psi =
+                extract_little_endian(data, 16, 8) * (0.04f * BAR_TO_PSI);
+            can_data.boost_psi = (
+                extract_little_endian(data, 39, 9) * 0.01f - ATMOSPHERIC_PRESSURE_BAR
+            ) * BAR_TO_PSI;
+            break;
 
-    if(!frame)
-        return;
-
-    for(int s=0;s<frame->signal_count;s++){
-        can_signal_t *sig = &frame->signals[s];
-
-        uint32_t raw = 0;
-
-        if(sig->len==2){
-            if(sig->endian==ENDIAN_BIG)
-                raw=(data[sig->offset]<<8)|data[sig->offset+1];
-            else
-                raw=(data[sig->offset+1]<<8)|data[sig->offset];
+        case 0x640: { // Motor_07: oil and coolant temperatures in Celsius
+            int32_t oil_temp_c = (int32_t)extract_little_endian(data, 16, 8) - 60;
+            uint32_t coolant_temp_raw = extract_little_endian(data, 24, 8);
+            can_data.oil_temp_f = oil_temp_c * 1.8f + 32.0f;
+            can_data.coolant_temp_f = (coolant_temp_raw * 0.75f - 48.0f) * 1.8f + 32.0f;
+            break;
         }
-        else{
-            raw=data[sig->offset];
-        }
-
-        if(sig->target)
-            *sig->target = raw*sig->scale + sig->offset_val;
     }
 }
 
@@ -160,8 +165,6 @@ int detect_can_bitrate()
 
 void canbus_init(void)
 {
-    protocol_loader_init();
-
     int bitrate = detect_can_bitrate();
 
     twai_general_config_t g_config =
@@ -188,8 +191,9 @@ void canbus_task(void *arg){
 
     while (1){
         if (twai_receive(&message, pdMS_TO_TICKS(10)) == ESP_OK){
-            if (!message.extd && !message.rtr)
-            process_can_frame(message.identifier, message.data);
+            if (!message.extd && !message.rtr) {
+                process_can_frame(message.identifier, message.data, message.data_length_code);
+            }
         }
     }
 }
