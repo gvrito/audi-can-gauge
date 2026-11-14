@@ -22,8 +22,8 @@ static const int can_rates[] = {
 // GPIO CONFIG
 // =======================================================
 
-#define CAN_TX GPIO_NUM_5
-#define CAN_RX GPIO_NUM_4
+#define CAN_TX GPIO_NUM_43
+#define CAN_RX GPIO_NUM_44
 #define BAR_TO_PSI 14.5037738f
 #define ATMOSPHERIC_PRESSURE_BAR 1.0f
 

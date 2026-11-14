@@ -77,10 +77,12 @@ These are the GPIO assignments in the firmware. Confirm they are available on th
 | LCD QSPI data | GPIO 11-14 |
 | LCD reset | GPIO 21 |
 | Touch controller | FT3168; I2C SDA 47, SCL 48 |
-| CAN TX / RX | GPIO 5 / GPIO 4 |
+| CAN TX / RX | GPIO 43 / GPIO 44 |
 | Wideband AFR analog input | GPIO 8, ADC1 channel 7 |
 | UART 1 TX | GPIO 17 |
 | UART 2 TX | GPIO 18 |
+
+The primary ESP-IDF console is routed to the ESP32-S3 USB Serial/JTAG controller so it does not conflict with CAN. Use the board's native USB Serial/JTAG connection for the application console; a USB-to-UART bridge connected to GPIO43/44 cannot be used for CAN and UART console simultaneously.
 
 The display startup code recognizes SH8601 and CO5300 panel IDs. The touch controller is configured for a 466 x 466 display.
 
@@ -97,7 +99,7 @@ The payload retains the existing field order and scaling: oil temperature (°F x
 
 ## Build and flash
 
-Use the **ESP-IDF 5.5.6** environment with the target set to `esp32s3`. From an ESP-IDF terminal:
+Use the **ESP-IDF 5.5.6** environment with the target set to `esp32s3`. From an ESP-IDF terminal, connect the monitor to the board's native USB Serial/JTAG port:
 
 ```powershell
 idf.py build
