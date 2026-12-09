@@ -7,6 +7,7 @@
 #define UI_SCREEN1_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #define UI_TACH_MAX_RPM 7000U
 #define UI_TACH_REDLINE_RPM 6000U
@@ -20,6 +21,8 @@ extern void ui_Screen1_screen_init(void);
 extern void ui_Screen1_screen_destroy(void);
 extern lv_obj_t *ui_Screen1;
 extern lv_obj_t *ui_rpm_page;
+extern lv_obj_t *ui_boost_page;
+extern lv_obj_t *ui_temperature_page;
 extern lv_obj_t *ui_tach_background;
 extern lv_obj_t *ui_tach_meter;
 extern lv_obj_t *ui_boost_meter;
@@ -32,11 +35,17 @@ extern lv_obj_t *ui_label_mixture_value;
 extern lv_obj_t *ui_label_target_value;
 extern lv_obj_t *ui_label_coolant_temp_value;
 extern lv_obj_t *ui_label_oil_temp_value;
+extern lv_obj_t *ui_rev_limit_minus_button;
+extern lv_obj_t *ui_rev_limit_plus_button;
+extern lv_obj_t *ui_rev_limit_panel;
 extern lv_obj_t *ui_coolant_temp_meter;
 extern lv_obj_t *ui_oil_temp_meter;
 extern lv_meter_indicator_t *ui_coolant_temp_needle;
 extern lv_meter_indicator_t *ui_oil_temp_needle;
 extern bool ui_is_lambda_mode(void);
+extern void ui_set_rev_limit(uint16_t rpm);
+extern void ui_set_rev_limit_adjustment(bool visible, uint16_t rpm, bool save_failed);
+extern void ui_set_peak_mode(bool boost_peak, bool temperature_peak);
 
 // CUSTOM VARIABLES
 

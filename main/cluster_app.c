@@ -1,11 +1,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_err.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "lvgl.h"
 #include "ui.h"
 #include "cluster_app.h"
 #include "driver/uart.h"
+#include "nvs.h"
 #include "odometer/odometer.h"
 #include "canbus.h"
 
@@ -23,8 +25,15 @@
 #define GAUGE_PKT_LEN 26
 #define UART_TX_BUF_SIZE 256
 #define UART_BAUD_RATE 2000000
+#define GAUGE_UI_UPDATE_PERIOD_MS 20U
 #define TACH_FLASH_HALF_PERIOD_MS 100U
+#define RPM_LIMIT_MIN 4000U
+#define RPM_LIMIT_MAX UI_TACH_MAX_RPM
+#define RPM_LIMIT_STEP 100U
+#define RPM_LIMIT_NAMESPACE "gauge"
+#define RPM_LIMIT_KEY "rev_limit"
 
+static const char *TAG = "cluster_app";
 typedef struct {
     float oil_temp_f;
     float water_temp_f;
@@ -33,6 +42,7 @@ typedef struct {
     float lambda;
     float lambda_target;
     bool temperatures_valid;
+    bool boost_valid;
     bool lambda_valid;
     bool lambda_target_valid;
     uint16_t engine_rpm;
@@ -55,54 +65,126 @@ typedef struct __attribute__((packed)) {
 } gauge_payload_t;
 
 static gauge_data_t g_gauge_data;
-static bool tach_test_active;
-static uint32_t tach_test_start_ms;
+static uint16_t rpm_rev_limit = UI_TACH_REDLINE_RPM;
+static uint16_t selected_rpm_limit = UI_TACH_REDLINE_RPM;
+static bool rev_limit_adjusting;
+static bool boost_peak_view;
+static bool temperature_peak_view;
+static bool boost_peak_valid;
+static bool temperature_peaks_valid;
+static float session_peak_boost_psi;
+static float session_peak_coolant_c;
+static float session_peak_oil_c;
 
-static void tach_test_long_press_event(lv_event_t *event)
+static bool valid_rpm_limit(uint16_t rpm)
+{
+    return rpm >= RPM_LIMIT_MIN && rpm <= RPM_LIMIT_MAX &&
+           (rpm - RPM_LIMIT_MIN) % RPM_LIMIT_STEP == 0;
+}
+
+static void load_rpm_limit(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(RPM_LIMIT_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot open rev-limit settings: %s", esp_err_to_name(err));
+        return;
+    }
+
+    uint16_t stored_limit;
+    err = nvs_get_u16(handle, RPM_LIMIT_KEY, &stored_limit);
+    nvs_close(handle);
+
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGI(TAG, "No saved rev limit; using %u RPM", (unsigned)rpm_rev_limit);
+        return;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot read rev limit: %s", esp_err_to_name(err));
+        return;
+    }
+    if (!valid_rpm_limit(stored_limit)) {
+        ESP_LOGW(TAG, "Ignoring invalid saved rev limit: %u RPM", (unsigned)stored_limit);
+        return;
+    }
+
+    rpm_rev_limit = stored_limit;
+    ESP_LOGI(TAG, "Loaded rev limit: %u RPM", (unsigned)rpm_rev_limit);
+}
+
+static esp_err_t save_rpm_limit(uint16_t rpm)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(RPM_LIMIT_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot open rev-limit settings: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    err = nvs_set_u16(handle, RPM_LIMIT_KEY, rpm);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    nvs_close(handle);
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot save rev limit: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+static void rpm_limit_long_press_event(lv_event_t *event)
 {
     (void)event;
-    tach_test_active = !tach_test_active;
-    if (tach_test_active) {
-        tach_test_start_ms = lv_tick_get();
+    if (!rev_limit_adjusting) {
+        selected_rpm_limit = rpm_rev_limit;
+        rev_limit_adjusting = true;
+        ui_set_rev_limit_adjustment(true, selected_rpm_limit, false);
+        return;
     }
+
+    if (save_rpm_limit(selected_rpm_limit) != ESP_OK) {
+        ui_set_rev_limit_adjustment(true, selected_rpm_limit, true);
+        return;
+    }
+
+    rpm_rev_limit = selected_rpm_limit;
+    rev_limit_adjusting = false;
+    ui_set_rev_limit_adjustment(false, rpm_rev_limit, false);
 }
 
-static uint16_t interpolate_rpm(uint32_t elapsed_ms, uint32_t duration_ms,
-                                uint16_t start_rpm, uint16_t end_rpm)
+static void adjust_rpm_limit_event(lv_event_t *event)
 {
-    if (elapsed_ms >= duration_ms) {
-        return end_rpm;
+    if (!rev_limit_adjusting) {
+        return;
     }
 
-    return (uint16_t)(start_rpm +
-                      ((uint32_t)(end_rpm - start_rpm) * elapsed_ms) / duration_ms);
-}
-
-static bool get_tach_test_values(uint16_t *rpm, uint8_t *gear)
-{
-    if (!tach_test_active) {
-        return false;
-    }
-
-    uint32_t elapsed_ms = lv_tick_get() - tach_test_start_ms;
-    if (elapsed_ms < 2000U) {
-        *gear = 1;
-        *rpm = interpolate_rpm(elapsed_ms, 2000U, 1800U, 6500U);
-    } else if (elapsed_ms < 2300U) {
-        *gear = 2;
-        *rpm = 4400U;
-    } else if (elapsed_ms < 4300U) {
-        *gear = 2;
-        *rpm = interpolate_rpm(elapsed_ms - 2300U, 2000U, 4400U, 6500U);
-    } else if (elapsed_ms < 4600U) {
-        *gear = 3;
-        *rpm = 4500U;
+    lv_obj_t *button = lv_event_get_target(event);
+    if (button == ui_rev_limit_minus_button && selected_rpm_limit > RPM_LIMIT_MIN) {
+        selected_rpm_limit -= RPM_LIMIT_STEP;
+    } else if (button == ui_rev_limit_plus_button && selected_rpm_limit < RPM_LIMIT_MAX) {
+        selected_rpm_limit += RPM_LIMIT_STEP;
     } else {
-        *gear = 3;
-        *rpm = interpolate_rpm(elapsed_ms - 4600U, 2200U, 4500U, 6800U);
+        return;
     }
 
-    return true;
+    rpm_rev_limit = selected_rpm_limit;
+    ui_set_rev_limit(rpm_rev_limit);
+    ui_set_rev_limit_adjustment(true, selected_rpm_limit, false);
+}
+
+static void boost_peak_long_press_event(lv_event_t *event)
+{
+    (void)event;
+    boost_peak_view = !boost_peak_view;
+    ui_set_peak_mode(boost_peak_view, temperature_peak_view);
+}
+
+static void temperature_peak_long_press_event(lv_event_t *event)
+{
+    (void)event;
+    temperature_peak_view = !temperature_peak_view;
+    ui_set_peak_mode(boost_peak_view, temperature_peak_view);
 }
 
 static void update_value_label(lv_obj_t *label, const char *value)
@@ -130,29 +212,50 @@ static void gauge_timer(lv_timer_t *timer)
 
     static bool oil_temp_is_red;
     static bool lambda_is_red;
+    static int32_t last_boost_psi = INT32_MIN;
+    static int32_t last_engine_rpm = INT32_MIN;
+    static int32_t last_coolant_temp = INT32_MIN;
+    static int32_t last_oil_temp = INT32_MIN;
     char value[16];
 
-    int boost_psi = (int)lroundf(g_gauge_data.boost_psi);
+    int boost_psi;
+    float boost_display_psi = g_gauge_data.boost_psi;
+    bool boost_display_valid = g_gauge_data.boost_valid;
+    if (g_gauge_data.boost_valid &&
+        (!boost_peak_valid || g_gauge_data.boost_psi > session_peak_boost_psi)) {
+        session_peak_boost_psi = g_gauge_data.boost_psi;
+        boost_peak_valid = true;
+    }
+    if (boost_peak_view) {
+        boost_display_valid = boost_peak_valid;
+        if (boost_peak_valid) {
+            boost_display_psi = session_peak_boost_psi;
+        }
+    }
+    boost_psi = boost_display_valid ? (int)lroundf(boost_display_psi) : 0;
     if (boost_psi < -15) boost_psi = -15;
     if (boost_psi > 30) boost_psi = 30;
-    lv_meter_set_indicator_value(ui_boost_meter, ui_boost_needle, boost_psi);
-    snprintf(value, sizeof(value), "%.1f", g_gauge_data.boost_psi);
+    if (boost_psi != last_boost_psi) {
+        lv_meter_set_indicator_value(ui_boost_meter, ui_boost_needle, boost_psi);
+        last_boost_psi = boost_psi;
+    }
+    if (boost_display_valid) {
+        snprintf(value, sizeof(value), "%.1f", boost_display_psi);
+    } else {
+        snprintf(value, sizeof(value), "--.-");
+    }
     update_value_label(ui_label_boost_value, value);
 
     uint16_t displayed_rpm = g_gauge_data.engine_rpm_valid ? g_gauge_data.engine_rpm : 0;
     uint8_t displayed_gear = g_gauge_data.gear;
     bool displayed_gear_valid = g_gauge_data.gear_valid;
-    uint16_t simulated_rpm;
-    uint8_t simulated_gear;
-    if (get_tach_test_values(&simulated_rpm, &simulated_gear)) {
-        displayed_rpm = simulated_rpm;
-        displayed_gear = simulated_gear;
-        displayed_gear_valid = true;
-    }
 
     int32_t engine_rpm = displayed_rpm;
     if (engine_rpm > UI_TACH_MAX_RPM) engine_rpm = UI_TACH_MAX_RPM;
-    lv_meter_set_indicator_end_value(ui_tach_meter, ui_tach_progress, engine_rpm);
+    if (engine_rpm != last_engine_rpm) {
+        lv_meter_set_indicator_end_value(ui_tach_meter, ui_tach_progress, engine_rpm);
+        last_engine_rpm = engine_rpm;
+    }
 
     bool lambda_mode = ui_is_lambda_mode();
     if (g_gauge_data.lambda_valid) {
@@ -186,26 +289,49 @@ static void gauge_timer(lv_timer_t *timer)
     update_value_label(ui_label_target_value, value);
 
     float coolant_temp_c = (g_gauge_data.water_temp_f - 32.0f) * (5.0f / 9.0f);
+    float oil_temp_c = (g_gauge_data.oil_temp_f - 32.0f) * (5.0f / 9.0f);
     if (g_gauge_data.temperatures_valid) {
-        snprintf(value, sizeof(value), "%.0f", coolant_temp_c);
-        int32_t coolant_needle_value = (int32_t)lroundf(coolant_temp_c);
+        if (!temperature_peaks_valid) {
+            session_peak_coolant_c = coolant_temp_c;
+            session_peak_oil_c = oil_temp_c;
+            temperature_peaks_valid = true;
+        } else {
+            if (coolant_temp_c > session_peak_coolant_c) {
+                session_peak_coolant_c = coolant_temp_c;
+            }
+            if (oil_temp_c > session_peak_oil_c) {
+                session_peak_oil_c = oil_temp_c;
+            }
+        }
+
+        float displayed_coolant_temp_c =
+            temperature_peak_view ? session_peak_coolant_c : coolant_temp_c;
+        snprintf(value, sizeof(value), "%.0f", displayed_coolant_temp_c);
+        int32_t coolant_needle_value = (int32_t)lroundf(displayed_coolant_temp_c);
         if (coolant_needle_value < 70) coolant_needle_value = 70;
         if (coolant_needle_value > 120) coolant_needle_value = 120;
-        lv_meter_set_indicator_value(ui_coolant_temp_meter, ui_coolant_temp_needle,
-                                     coolant_needle_value);
+        if (coolant_needle_value != last_coolant_temp) {
+            lv_meter_set_indicator_value(ui_coolant_temp_meter, ui_coolant_temp_needle,
+                                         coolant_needle_value);
+            last_coolant_temp = coolant_needle_value;
+        }
     } else {
         snprintf(value, sizeof(value), "--");
     }
     update_value_label(ui_label_coolant_temp_value, value);
 
-    float oil_temp_c = (g_gauge_data.oil_temp_f - 32.0f) * (5.0f / 9.0f);
     if (g_gauge_data.temperatures_valid) {
-        snprintf(value, sizeof(value), "%.0f", oil_temp_c);
-        int32_t oil_needle_value = (int32_t)lroundf(oil_temp_c);
+        float displayed_oil_temp_c =
+            temperature_peak_view ? session_peak_oil_c : oil_temp_c;
+        snprintf(value, sizeof(value), "%.0f", displayed_oil_temp_c);
+        int32_t oil_needle_value = (int32_t)lroundf(displayed_oil_temp_c);
         if (oil_needle_value < 60) oil_needle_value = 60;
         if (oil_needle_value > 140) oil_needle_value = 140;
-        lv_meter_set_indicator_value(ui_oil_temp_meter, ui_oil_temp_needle,
-                                     oil_needle_value);
+        if (oil_needle_value != last_oil_temp) {
+            lv_meter_set_indicator_value(ui_oil_temp_meter, ui_oil_temp_needle,
+                                         oil_needle_value);
+            last_oil_temp = oil_needle_value;
+        }
     } else {
         snprintf(value, sizeof(value), "--");
     }
@@ -221,7 +347,7 @@ static void gauge_timer(lv_timer_t *timer)
     bool flash_on = (lv_tick_get() / 500U) % 2U == 0;
     bool tach_flash_on = (lv_tick_get() / TACH_FLASH_HALF_PERIOD_MS) % 2U == 0;
     static bool tach_background_is_red;
-    bool flash_tach_background = displayed_rpm >= UI_TACH_REDLINE_RPM && tach_flash_on;
+    bool flash_tach_background = displayed_rpm >= rpm_rev_limit && tach_flash_on;
     if (flash_tach_background != tach_background_is_red) {
         if (flash_tach_background) {
             lv_obj_clear_flag(ui_tach_background, LV_OBJ_FLAG_HIDDEN);
@@ -305,6 +431,7 @@ static void can_mapping_task(void *arg)
         g_gauge_data.water_temp_f = can_data.coolant_temp_f;
         g_gauge_data.oil_temp_f = can_data.oil_temp_f;
         g_gauge_data.boost_psi = can_data.boost_psi;
+        g_gauge_data.boost_valid = can_data.boost_valid;
         g_gauge_data.lambda = can_data.lambda;
         g_gauge_data.lambda_target = can_data.lambda_target;
         g_gauge_data.temperatures_valid = can_data.temperatures_valid;
@@ -350,11 +477,24 @@ static void can_mapping_task(void *arg)
 void cluster_app_start(void)
 {
     odometer_init();
+    load_rpm_limit();
     ui_init();
+    ui_set_rev_limit(rpm_rev_limit);
+    ui_set_peak_mode(false, false);
     lv_obj_add_flag(ui_rpm_page, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(ui_rpm_page, tach_test_long_press_event,
+    lv_obj_add_event_cb(ui_rpm_page, rpm_limit_long_press_event,
                         LV_EVENT_LONG_PRESSED, NULL);
-    lv_timer_create(gauge_timer, 10, NULL);
+    lv_obj_add_event_cb(ui_rev_limit_panel, rpm_limit_long_press_event,
+                        LV_EVENT_LONG_PRESSED, NULL);
+    lv_obj_add_event_cb(ui_rev_limit_minus_button, adjust_rpm_limit_event,
+                        LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(ui_rev_limit_plus_button, adjust_rpm_limit_event,
+                        LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(ui_boost_page, boost_peak_long_press_event,
+                        LV_EVENT_LONG_PRESSED, NULL);
+    lv_obj_add_event_cb(ui_temperature_page, temperature_peak_long_press_event,
+                        LV_EVENT_LONG_PRESSED, NULL);
+    lv_timer_create(gauge_timer, GAUGE_UI_UPDATE_PERIOD_MS, NULL);
 
     uart_init(UART_PORT, UART_TX_PIN, UART_PIN_NO_CHANGE, UART_TX_BUF_SIZE, UART_BAUD_RATE);
     uart_init(UART1_PORT, UART1_TX_PIN, UART_PIN_NO_CHANGE, UART_TX_BUF_SIZE, UART_BAUD_RATE);

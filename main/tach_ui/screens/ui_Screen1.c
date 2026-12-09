@@ -1,6 +1,8 @@
 #include "../ui.h"
 #include <stdio.h>
 
+LV_FONT_DECLARE(ui_gear_font);
+
 #define DISPLAY_WIDTH 466
 #define DISPLAY_HEIGHT 466
 #define BOOST_MIN_PSI (-15)
@@ -13,6 +15,8 @@
 
 lv_obj_t *ui_Screen1 = NULL;
 lv_obj_t *ui_rpm_page = NULL;
+lv_obj_t *ui_boost_page = NULL;
+lv_obj_t *ui_temperature_page = NULL;
 lv_obj_t *ui_tach_background = NULL;
 lv_obj_t *ui_tach_meter = NULL;
 lv_obj_t *ui_boost_meter = NULL;
@@ -24,6 +28,8 @@ static lv_obj_t *ui_label_target_title = NULL;
 lv_obj_t *ui_label_target_value = NULL;
 lv_obj_t *ui_label_coolant_temp_value = NULL;
 lv_obj_t *ui_label_oil_temp_value = NULL;
+lv_obj_t *ui_rev_limit_minus_button = NULL;
+lv_obj_t *ui_rev_limit_plus_button = NULL;
 lv_obj_t *ui_coolant_temp_meter = NULL;
 lv_obj_t *ui_oil_temp_meter = NULL;
 lv_meter_indicator_t *ui_boost_needle = NULL;
@@ -31,12 +37,59 @@ lv_meter_indicator_t *ui_tach_progress = NULL;
 lv_meter_indicator_t *ui_coolant_temp_needle = NULL;
 lv_meter_indicator_t *ui_oil_temp_needle = NULL;
 
+static lv_obj_t *ui_label_boost_title;
+static lv_obj_t *ui_label_coolant_title;
+static lv_obj_t *ui_label_oil_title;
+lv_obj_t *ui_rev_limit_panel;
+static lv_obj_t *ui_rev_limit_value;
+static lv_obj_t *ui_rev_limit_status;
+static lv_meter_indicator_t *ui_tach_redline;
 static bool lambda_mode;
 static uint32_t last_boost_page_tap;
 
 bool ui_is_lambda_mode(void)
 {
     return lambda_mode;
+}
+
+void ui_set_rev_limit(uint16_t rpm)
+{
+    if (ui_tach_meter != NULL && ui_tach_redline != NULL) {
+        lv_meter_set_indicator_start_value(ui_tach_meter, ui_tach_redline, rpm);
+    }
+}
+
+void ui_set_rev_limit_adjustment(bool visible, uint16_t rpm, bool save_failed)
+{
+    if (ui_rev_limit_panel == NULL) {
+        return;
+    }
+
+    if (!visible) {
+        lv_obj_add_flag(ui_rev_limit_panel, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
+    char value[16];
+    snprintf(value, sizeof(value), "%u RPM", (unsigned)rpm);
+    lv_label_set_text(ui_rev_limit_value, value);
+    lv_label_set_text(ui_rev_limit_status,
+                      save_failed ? "SAVE FAILED - HOLD TO RETRY" : "TAP +/-; HOLD TO SAVE");
+    lv_obj_clear_flag(ui_rev_limit_panel, LV_OBJ_FLAG_HIDDEN);
+}
+
+void ui_set_peak_mode(bool boost_peak, bool temperature_peak)
+{
+    if (ui_label_boost_title != NULL) {
+        lv_label_set_text(ui_label_boost_title, boost_peak ? "BOOST MAX" : "BOOST");
+    }
+    if (ui_label_coolant_title != NULL) {
+        lv_label_set_text(ui_label_coolant_title, temperature_peak ? "COOLANT MAX" : "COOLANT");
+    }
+    if (ui_label_oil_title != NULL) {
+        lv_label_set_text(ui_label_oil_title,
+                          temperature_peak ? "OIL TEMPERATURE MAX" : "OIL TEMPERATURE");
+    }
 }
 
 static lv_obj_t *create_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
@@ -125,6 +178,7 @@ static void boost_page_click_event(lv_event_t *event)
 
 static void create_boost_page(lv_obj_t *tile)
 {
+    ui_boost_page = tile;
     style_tile(tile);
     create_divider(tile, BOOST_DIVIDER_Y);
     lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
@@ -187,8 +241,8 @@ static void create_boost_page(lv_obj_t *tile)
     lv_obj_set_style_border_width(hub_core, 0, LV_PART_MAIN);
     lv_obj_clear_flag(hub_core, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *boost_title = create_label(tile, "BOOST", &lv_font_montserrat_14, 220, white);
-    lv_obj_set_style_text_letter_space(boost_title, 3, LV_PART_MAIN);
+    ui_label_boost_title = create_label(tile, "BOOST", &lv_font_montserrat_14, 220, white);
+    lv_obj_set_style_text_letter_space(ui_label_boost_title, 3, LV_PART_MAIN);
     ui_label_boost_value = create_label(tile, "0.0", &lv_font_montserrat_28, 238, white);
     create_label(tile, "PSI", &lv_font_montserrat_14, 270, lv_color_hex(0xB6B8BA));
 
@@ -199,6 +253,71 @@ static void create_boost_page(lv_obj_t *tile)
     ui_label_target_title = create_label(tile, "TARGET", &lv_font_montserrat_14, 397, white);
     ui_label_target_value = create_label(tile, "--.-", &lv_font_montserrat_28, 420, white);
     set_centered_zoom(ui_label_target_value, 320);
+}
+
+static void create_rev_limit_panel(lv_obj_t *tile)
+{
+    const lv_color_t white = lv_color_hex(0xF2F2EF);
+    const lv_color_t red = lv_color_hex(0xFF3043);
+
+    ui_rev_limit_panel = lv_obj_create(tile);
+    lv_obj_set_size(ui_rev_limit_panel, 360, 218);
+    lv_obj_align(ui_rev_limit_panel, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(ui_rev_limit_panel, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ui_rev_limit_panel, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(ui_rev_limit_panel, red, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ui_rev_limit_panel, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(ui_rev_limit_panel, 16, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(ui_rev_limit_panel, 0, LV_PART_MAIN);
+    lv_obj_add_flag(ui_rev_limit_panel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(ui_rev_limit_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(ui_rev_limit_panel, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *title = lv_label_create(ui_rev_limit_panel);
+    lv_label_set_text(title, "REV LIMIT");
+    lv_obj_set_style_text_color(title, white, LV_PART_MAIN);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
+
+    ui_rev_limit_status = lv_label_create(ui_rev_limit_panel);
+    lv_label_set_text(ui_rev_limit_status, "TAP +/-; HOLD TO SAVE");
+    lv_obj_set_style_text_color(ui_rev_limit_status, lv_color_hex(0xB6B8BA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(ui_rev_limit_status, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_align(ui_rev_limit_status, LV_ALIGN_TOP_MID, 0, 40);
+
+    ui_rev_limit_value = lv_label_create(ui_rev_limit_panel);
+    lv_label_set_text(ui_rev_limit_value, "6000 RPM");
+    lv_obj_set_style_text_color(ui_rev_limit_value, white, LV_PART_MAIN);
+    lv_obj_set_style_text_font(ui_rev_limit_value, &lv_font_montserrat_28, LV_PART_MAIN);
+    lv_obj_align(ui_rev_limit_value, LV_ALIGN_TOP_MID, 0, 66);
+
+    ui_rev_limit_minus_button = lv_btn_create(ui_rev_limit_panel);
+    lv_obj_set_size(ui_rev_limit_minus_button, 130, 58);
+    lv_obj_set_pos(ui_rev_limit_minus_button, 28, 140);
+    lv_obj_set_style_bg_color(ui_rev_limit_minus_button, lv_color_hex(0x303030), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ui_rev_limit_minus_button, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ui_rev_limit_minus_button, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(ui_rev_limit_minus_button, 12, LV_PART_MAIN);
+
+    lv_obj_t *minus_label = lv_label_create(ui_rev_limit_minus_button);
+    lv_label_set_text(minus_label, "-100");
+    lv_obj_set_style_text_color(minus_label, white, LV_PART_MAIN);
+    lv_obj_set_style_text_font(minus_label, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_center(minus_label);
+
+    ui_rev_limit_plus_button = lv_btn_create(ui_rev_limit_panel);
+    lv_obj_set_size(ui_rev_limit_plus_button, 130, 58);
+    lv_obj_set_pos(ui_rev_limit_plus_button, 202, 140);
+    lv_obj_set_style_bg_color(ui_rev_limit_plus_button, red, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ui_rev_limit_plus_button, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ui_rev_limit_plus_button, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(ui_rev_limit_plus_button, 12, LV_PART_MAIN);
+
+    lv_obj_t *plus_label = lv_label_create(ui_rev_limit_plus_button);
+    lv_label_set_text(plus_label, "+100");
+    lv_obj_set_style_text_color(plus_label, white, LV_PART_MAIN);
+    lv_obj_set_style_text_font(plus_label, &lv_font_montserrat_16, LV_PART_MAIN);
+    lv_obj_center(plus_label);
 }
 
 static void create_rpm_page(lv_obj_t *tile)
@@ -244,23 +363,22 @@ static void create_rpm_page(lv_obj_t *tile)
     lv_meter_set_indicator_start_value(ui_tach_meter, ui_tach_progress, 0);
     lv_meter_set_indicator_end_value(ui_tach_meter, ui_tach_progress, 0);
 
-    lv_meter_indicator_t *redline_arc = lv_meter_add_arc(ui_tach_meter, scale, 7, red, 0);
-    lv_meter_set_indicator_start_value(ui_tach_meter, redline_arc, UI_TACH_REDLINE_RPM);
-    lv_meter_set_indicator_end_value(ui_tach_meter, redline_arc, UI_TACH_MAX_RPM);
+    ui_tach_redline = lv_meter_add_arc(ui_tach_meter, scale, 7, red, 0);
+    lv_meter_set_indicator_start_value(ui_tach_meter, ui_tach_redline, UI_TACH_REDLINE_RPM);
+    lv_meter_set_indicator_end_value(ui_tach_meter, ui_tach_redline, UI_TACH_MAX_RPM);
 
     ui_label_gear_value = lv_label_create(tile);
     lv_label_set_text(ui_label_gear_value, "--");
     lv_obj_set_width(ui_label_gear_value, DISPLAY_WIDTH);
     lv_obj_set_style_text_align(ui_label_gear_value, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_set_style_text_color(ui_label_gear_value, white, LV_PART_MAIN);
-    lv_obj_set_style_text_font(ui_label_gear_value, &lv_font_montserrat_48, LV_PART_MAIN);
+    lv_obj_set_style_text_font(ui_label_gear_value, &ui_gear_font, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(ui_label_gear_value, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_opa(ui_label_gear_value, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_transform_pivot_x(ui_label_gear_value, lv_pct(50), LV_PART_MAIN);
-    lv_obj_set_style_transform_pivot_y(ui_label_gear_value, lv_pct(50), LV_PART_MAIN);
-    lv_obj_set_style_transform_zoom(ui_label_gear_value, 1280, LV_PART_MAIN);
     lv_obj_align(ui_label_gear_value, LV_ALIGN_CENTER, 0, 0);
     lv_obj_clear_flag(ui_label_gear_value, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    create_rev_limit_panel(tile);
 }
 
 static lv_obj_t *create_temperature_meter(lv_obj_t *tile, lv_coord_t y, uint32_t rotation,
@@ -337,6 +455,7 @@ static lv_obj_t *create_temperature_meter(lv_obj_t *tile, lv_coord_t y, uint32_t
 
 static void create_temperature_page(lv_obj_t *tile)
 {
+    ui_temperature_page = tile;
     style_tile(tile);
     create_divider(tile, DISPLAY_HEIGHT / 2);
 
@@ -350,12 +469,13 @@ static void create_temperature_page(lv_obj_t *tile)
         &ui_oil_temp_needle);
 
     ui_label_coolant_temp_value = create_label(tile, "--", &lv_font_montserrat_48, 147, white);
-    lv_obj_t *coolant_title = create_label(tile, "COOLANT", &lv_font_montserrat_14, 208, white);
-    lv_obj_set_style_text_letter_space(coolant_title, 2, LV_PART_MAIN);
+    ui_label_coolant_title = create_label(tile, "COOLANT", &lv_font_montserrat_14, 208, white);
+    lv_obj_set_style_text_letter_space(ui_label_coolant_title, 2, LV_PART_MAIN);
 
-    lv_obj_t *temp_title = create_label(tile, "OIL TEMPERATURE", &lv_font_montserrat_14, 238, white);
-    lv_obj_set_style_text_letter_space(temp_title, 2, LV_PART_MAIN);
+    ui_label_oil_title = create_label(tile, "OIL TEMPERATURE", &lv_font_montserrat_14, 238, white);
+    lv_obj_set_style_text_letter_space(ui_label_oil_title, 2, LV_PART_MAIN);
     ui_label_oil_temp_value = create_label(tile, "--", &lv_font_montserrat_48, 258, white);
+    lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
 }
 
 void ui_Screen1_screen_init(void)
@@ -396,6 +516,8 @@ void ui_Screen1_screen_destroy(void)
 
     ui_Screen1 = NULL;
     ui_rpm_page = NULL;
+    ui_boost_page = NULL;
+    ui_temperature_page = NULL;
     ui_tach_background = NULL;
     ui_tach_meter = NULL;
     ui_boost_meter = NULL;
@@ -409,8 +531,17 @@ void ui_Screen1_screen_destroy(void)
     ui_label_target_value = NULL;
     ui_label_coolant_temp_value = NULL;
     ui_label_oil_temp_value = NULL;
+    ui_rev_limit_minus_button = NULL;
+    ui_rev_limit_plus_button = NULL;
     ui_coolant_temp_meter = NULL;
     ui_oil_temp_meter = NULL;
     ui_coolant_temp_needle = NULL;
     ui_oil_temp_needle = NULL;
+    ui_label_boost_title = NULL;
+    ui_label_coolant_title = NULL;
+    ui_label_oil_title = NULL;
+    ui_rev_limit_panel = NULL;
+    ui_rev_limit_value = NULL;
+    ui_rev_limit_status = NULL;
+    ui_tach_redline = NULL;
 }

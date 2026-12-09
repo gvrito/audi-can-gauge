@@ -15,6 +15,7 @@ typedef struct {
     float lambda;
     float lambda_target;
     bool temperatures_valid;
+    bool boost_valid;
     bool engine_rpm_valid;
     bool gear_valid;
     bool lambda_valid;

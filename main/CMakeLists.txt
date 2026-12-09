@@ -4,6 +4,7 @@ idf_component_register(
         "cluster_app.c"
         "tach_ui/ui.c"
         "tach_ui/screens/ui_Screen1.c"
+        "tach_ui/screens/ui_gear_font.c"
         "tach_ui/images/ui_img_audi_loader.c"
         "tach_ui/boot/boot_screen.c"
         "tach_ui/components/ui_comp_hook.c"

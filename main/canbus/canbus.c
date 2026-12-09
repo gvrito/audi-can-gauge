@@ -77,6 +77,7 @@ void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
             can_data.boost_psi = (
                 extract_little_endian(data, 39, 9) * 0.01f - ATMOSPHERIC_PRESSURE_BAR
             ) * BAR_TO_PSI;
+            can_data.boost_valid = true;
             break;
 
         case 0x640: { // Motor_07: oil and coolant temperatures in Celsius
