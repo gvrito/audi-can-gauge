@@ -1,6 +1,6 @@
 # Audi-Style ESP32-S3 Gauge Cluster
 
-A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It combines the project's ESP32-S3 display setup with a minimal two-page interface for boost, AFR, oil pressure, and oil temperature.
+A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It combines the project's ESP32-S3 display setup with a minimal two-page interface for boost, lambda, oil pressure, and oil temperature.
 
 | Platform | Display | Framework |
 |---|---|---|
@@ -21,13 +21,13 @@ A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It com
 
 - Black, white, and red Audi-inspired styling.
 - Horizontal touch swiping between two gauge pages.
+- Double-tap the boost page to switch its lower readout between gasoline-equivalent AFR and lambda.
 - Startup screen with the supplied Audi-rings image, followed by a fade to the gauges.
-- VW MLB CAN decoding for vehicle speed, oil pressure, charge pressure, and temperatures.
-- Wideband AFR input through the ESP32-S3 ADC.
+- VW MLB CAN decoding for vehicle speed, charge pressure, and temperatures.
+- Measured and target lambda values queried from the engine ECU using Mode 22 diagnostics.
 - Flashing warnings:
-  - Oil pressure below **10 PSI**.
   - Oil temperature below **30 °C** or above **110 °C**.
-  - AFR above **13.0** while boost is above **7 PSI**.
+  - AFR above **13.0** (lambda above **0.884**) while boost is above **7 PSI**.
 - CAN-speed odometer accumulation saved to NVS.
 - Two UART transmit outputs with the existing 26-byte gauge packet format.
 
@@ -37,10 +37,10 @@ GPS and GPS-dependent lap timing are not included.
 
 | Page | Upper half | Lower half |
 |---|---|---|
-| **Boost / AFR** | Half-dial, red needle, PSI scale from **-15 to 30** | Large numeric AFR value |
-| **Oil** | Large numeric oil pressure in **PSI** | Large numeric oil temperature in **°C** |
+| **Boost / AFR** | Half-dial, red needle, PSI scale from **-15 to 30** | Large measured AFR or lambda, with its target below |
+| **Temperatures** | Coolant temperature in **°C** | Oil temperature in **°C** |
 
-The boost scale marks are **-15, -7, 0, 7, 15, 22, and 30 PSI**. Oil values are numeric; they do not use arcs.
+Double-tap anywhere on the boost page to switch between AFR and lambda. AFR is calculated as `lambda x 14.7`, assuming gasoline stoichiometry; target AFR is converted the same way. The boost scale marks are **-15, -7, 0, 7, 15, 22, and 30 PSI**. Temperature values are numeric; they do not use arcs.
 
 ## Vehicle data
 
@@ -53,18 +53,24 @@ The decoder currently handles these standard 8-byte frames:
 | CAN ID | Signal | Conversion and use |
 |---|---|---|
 | `0x100` (`ESP_01`) | Vehicle speed, bits 32-47 | `raw * 0.01 km/h`; used for odometer accumulation |
-| `0x107` (`Motor_04`) | Oil pressure, bits 16-23 | `raw * 0.04 bar`, converted to PSI |
 | `0x107` (`Motor_04`) | Charge pressure, bits 39-47 | `raw * 0.01 bar`; subtracts a nominal 1 bar, then converts to PSI |
 | `0x640` (`Motor_07`) | Oil temperature, bits 16-23 | `raw - 60 °C`; converted to °F internally and shown in °C |
 | `0x640` (`Motor_07`) | Coolant temperature, bits 24-31 | `raw * 0.75 - 48 °C`; converted to °F for the UART payload |
 
 The original [VW MLB signal database](main/canbus/protocols/vw_mlb.json) remains in the repository as a reference; it is not embedded or parsed at runtime. The firmware uses a small dedicated decoder in [main/canbus/canbus.c](main/canbus/canbus.c).
 
-### AFR input
+### Lambda and target lambda
 
-The current VW MLB database does not define an AFR/lambda signal. The `air_fuel_ratio` dashboard value is therefore read from a wideband controller's analog output on **GPIO 8 (ADC1 channel 7)**, not from CAN.
+The supplied Mode 22 parameter set defines:
 
-The current conversion is `AFR = 2.375 * (V_ADC * 101/33) + 7.3125 + 0.7`. It samples eight ADC readings every 20 ms, applies an exponential filter, and clamps the display value to **7.0-22.0 AFR**. Recalibrate these settings for the specific wideband controller and interface; ensure the signal is safely scaled for the ESP32-S3 ADC.
+| Signal | Mode 22 DID | Conversion |
+|---|---:|---|
+| Measured lambda | `0x10C0` | unsigned 16-bit value / 1024 |
+| Target lambda | `0xF444` | unsigned 16-bit value / 32768 |
+
+The firmware sends read-only UDS ReadDataByIdentifier requests (`0x22`) to engine ECU CAN ID `0x7E0` and expects replies from `0x7E8`. It queries the two DIDs alternately, approximately five times per second each when the ECU responds. These IDs are used by the VW_Flash logger associated with this parameter set; they have not been verified on the specific vehicle. The firmware currently accepts the expected single-frame response format and marks values unavailable when responses stop for more than one second. Missing replies and ECU negative responses are reported in the log.
+
+The existing boost warning is retained as a lambda threshold of **0.884** with boost above **7 PSI**, equivalent to AFR 13.0 assuming gasoline stoichiometry of 14.7:1. The screen can display either lambda directly or gasoline-equivalent AFR; the existing UART packet format has no target-lambda field.
 
 ## Pin map
 
@@ -78,7 +84,6 @@ These are the GPIO assignments in the firmware. Confirm they are available on th
 | LCD reset | GPIO 21 |
 | Touch controller | FT3168; I2C SDA 47, SCL 48 |
 | CAN TX / RX | GPIO 43 / GPIO 44 |
-| Wideband AFR analog input | GPIO 8, ADC1 channel 7 |
 | UART 1 TX | GPIO 17 |
 | UART 2 TX | GPIO 18 |
 
@@ -95,7 +100,7 @@ Both UART ports transmit at **2,000,000 baud** (approximately 50 packets per sec
 3. Packed gauge payload
 4. CRC-16/CCITT
 
-The payload retains the existing field order and scaling: oil temperature (°F x 10), coolant temperature (°F x 10), oil pressure (PSI x 10), fuel pressure (PSI x 10), fuel level (percent x 10), AFR (x 10), boost (PSI x 10), lap time (ms), and lap delta (ms). Fuel and lap-time values are currently sent as zero because those sources are not implemented.
+The payload retains the existing field order and scaling: oil temperature (°F x 10), coolant temperature (°F x 10), oil pressure (PSI x 10), fuel pressure (PSI x 10), fuel level (percent x 10), AFR (x 10), boost (PSI x 10), lap time (ms), and lap delta (ms). Oil pressure is sent as zero because it is not used. The AFR slot is populated as lambda x 14.7 (gasoline-equivalent AFR); target lambda is not part of this packet. Fuel and lap-time values are currently sent as zero because those sources are not implemented.
 
 ## Build and flash
 
@@ -118,14 +123,14 @@ The project uses a custom partition table with a 3 MB factory application partit
 | `main/tach_ui/` | Gauge pages, fonts, and startup image |
 | `main/canbus/canbus.c` | CAN bitrate detection and VW MLB signal decoding |
 | `main/canbus/protocols/vw_mlb.json` | Reference signal database; not loaded by firmware |
-| `main/cluster_app.c` | AFR sampling, gauge warnings, odometer integration, and UART packets |
+| `main/cluster_app.c` | Gauge warnings, odometer integration, and UART packets |
 | `main/odometer/` | NVS-backed distance storage |
 | `components/touch_bsp/` | FT3168 touch-controller support |
 
 ## Notes and limitations
 
 - Charge pressure is treated as absolute pressure and converted to gauge PSI by subtracting a fixed **1 bar**. This is a nominal atmospheric reference, not a live barometric correction; verify the reading against the vehicle.
-- AFR is available only when the wideband analog output is connected and correctly calibrated.
-- Fuel pressure, fuel level, RPM, and lap timing are not shown on the current pages.
+- Lambda values require the engine ECU to support the listed Mode 22 identifiers and the configured diagnostic CAN addressing.
+- Oil pressure, fuel pressure, fuel level, RPM, and lap timing are not shown on the current pages.
 - Odometer distance is accumulated and persisted in NVS but is not displayed on these pages.
 - The project has been build-verified, but CAN values, touch behavior, and sensor calibration should be checked on the actual vehicle and display hardware.

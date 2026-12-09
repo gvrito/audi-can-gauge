@@ -24,9 +24,6 @@ extern lv_anim_t * test_Animation( lv_obj_t *TargetObject, int delay);
 // EVENTS
 extern lv_obj_t *ui____initial_actions0;
 
-// FONTS
-LV_FONT_DECLARE( ui_font_DotoLarge);
-
 // UI INIT
 void ui_init(void);
 void ui_destroy(void);

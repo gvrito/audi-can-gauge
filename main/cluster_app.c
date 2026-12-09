@@ -1,12 +1,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_err.h"
-#include "esp_log.h"
 #include "esp_timer.h"
 #include "lvgl.h"
 #include "ui.h"
 #include "cluster_app.h"
-#include "esp_adc/adc_oneshot.h"
 #include "driver/uart.h"
 #include "odometer/odometer.h"
 #include "canbus.h"
@@ -16,15 +14,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-
-#define AFR_ADC_CHANNEL ADC_CHANNEL_7
-#define ADC_MAX 4095.0f
-#define ADC_VREF 3.7f
-#define AFR_DIVIDER_GAIN ((68.0f + 33.0f) / 33.0f)
-#define AFR_OFFSET 0.7f
-#define AFR_FILTER_ALPHA 0.3f
-#define AFR_SAMPLE_COUNT 8
-#define AFR_UPDATE_PERIOD_MS 20
 
 #define UART_TX_PIN 17
 #define UART1_TX_PIN 18
@@ -38,10 +27,13 @@
 typedef struct {
     float oil_temp_f;
     float water_temp_f;
-    float oil_pressure_psi;
     float fuel_pressure_psi;
     float fuel_level_pct;
-    float afr;
+    float lambda;
+    float lambda_target;
+    bool temperatures_valid;
+    bool lambda_valid;
+    bool lambda_target_valid;
     float boost_psi;
 } gauge_data_t;
 
@@ -57,9 +49,7 @@ typedef struct __attribute__((packed)) {
     int32_t lap_delta_ms;
 } gauge_payload_t;
 
-static const char *TAG = "CLUSTER_APP";
 static gauge_data_t g_gauge_data;
-static adc_oneshot_unit_handle_t afr_adc_handle;
 
 static void update_value_label(lv_obj_t *label, const char *value)
 {
@@ -84,9 +74,8 @@ static void gauge_timer(lv_timer_t *timer)
 {
     (void)timer;
 
-    static bool oil_pressure_is_red;
     static bool oil_temp_is_red;
-    static bool afr_is_red;
+    static bool lambda_is_red;
     char value[16];
 
     int boost_psi = (int)lroundf(g_gauge_data.boost_psi);
@@ -94,26 +83,61 @@ static void gauge_timer(lv_timer_t *timer)
     if (boost_psi > 30) boost_psi = 30;
     lv_meter_set_indicator_value(ui_boost_meter, ui_boost_needle, boost_psi);
 
-    snprintf(value, sizeof(value), "%.1f", g_gauge_data.afr);
-    update_value_label(ui_label_afr_value, value);
+    bool lambda_mode = ui_is_lambda_mode();
+    if (g_gauge_data.lambda_valid) {
+        if (lambda_mode) {
+            snprintf(value, sizeof(value), "%.3f", g_gauge_data.lambda);
+        } else {
+            snprintf(value, sizeof(value), "%.1f", g_gauge_data.lambda * 14.7f);
+        }
+    } else {
+        if (lambda_mode) {
+            snprintf(value, sizeof(value), "--.---");
+        } else {
+            snprintf(value, sizeof(value), "--.-");
+        }
+    }
+    update_value_label(ui_label_mixture_value, value);
 
-    snprintf(value, sizeof(value), "%.1f", g_gauge_data.oil_pressure_psi);
-    update_value_label(ui_label_oil_pressure_value, value);
+    if (g_gauge_data.lambda_target_valid) {
+        if (lambda_mode) {
+            snprintf(value, sizeof(value), "%.3f", g_gauge_data.lambda_target);
+        } else {
+            snprintf(value, sizeof(value), "%.1f", g_gauge_data.lambda_target * 14.7f);
+        }
+    } else {
+        if (lambda_mode) {
+            snprintf(value, sizeof(value), "--.---");
+        } else {
+            snprintf(value, sizeof(value), "--.-");
+        }
+    }
+    update_value_label(ui_label_target_value, value);
+
+    float coolant_temp_c = (g_gauge_data.water_temp_f - 32.0f) * (5.0f / 9.0f);
+    if (g_gauge_data.temperatures_valid) {
+        snprintf(value, sizeof(value), "%.0f", coolant_temp_c);
+    } else {
+        snprintf(value, sizeof(value), "--");
+    }
+    update_value_label(ui_label_coolant_temp_value, value);
 
     float oil_temp_c = (g_gauge_data.oil_temp_f - 32.0f) * (5.0f / 9.0f);
-    snprintf(value, sizeof(value), "%.0f", oil_temp_c);
+    if (g_gauge_data.temperatures_valid) {
+        snprintf(value, sizeof(value), "%.0f", oil_temp_c);
+    } else {
+        snprintf(value, sizeof(value), "--");
+    }
     update_value_label(ui_label_oil_temp_value, value);
 
     bool flash_on = (lv_tick_get() / 500U) % 2U == 0;
-    update_alert_color(ui_label_oil_pressure_value,
-                       g_gauge_data.oil_pressure_psi < 10.0f && flash_on,
-                       &oil_pressure_is_red);
     update_alert_color(ui_label_oil_temp_value,
-                       (oil_temp_c > 110.0f || oil_temp_c < 30.0f) && flash_on,
+                       g_gauge_data.temperatures_valid &&
+                           (oil_temp_c > 110.0f || oil_temp_c < 30.0f) && flash_on,
                        &oil_temp_is_red);
-    update_alert_color(ui_label_afr_value,
-                       g_gauge_data.boost_psi > 7.0f && g_gauge_data.afr > 13.0f && flash_on,
-                       &afr_is_red);
+    bool lean_under_boost = g_gauge_data.lambda_valid && g_gauge_data.boost_psi > 7.0f &&
+                            g_gauge_data.lambda > (13.0f / 14.7f);
+    update_alert_color(ui_label_mixture_value, lean_under_boost && flash_on, &lambda_is_red);
 }
 
 static uint16_t crc16_ccitt(const uint8_t *data, uint16_t len)
@@ -129,58 +153,6 @@ static uint16_t crc16_ccitt(const uint8_t *data, uint16_t len)
     }
 
     return crc;
-}
-
-static void afr_adc_init(void)
-{
-    adc_oneshot_unit_init_cfg_t unit_config = {
-        .unit_id = ADC_UNIT_1,
-        .ulp_mode = ADC_ULP_MODE_DISABLE
-    };
-    adc_oneshot_chan_cfg_t channel_config = {
-        .bitwidth = ADC_BITWIDTH_12,
-        .atten = ADC_ATTEN_DB_12
-    };
-
-    ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_config, &afr_adc_handle));
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(afr_adc_handle, AFR_ADC_CHANNEL, &channel_config));
-}
-
-static void afr_adc_task(void *arg)
-{
-    (void)arg;
-    float filtered_afr = 14.7f;
-
-    while (true) {
-        uint32_t raw_sum = 0;
-        bool sample_valid = true;
-
-        for (uint8_t sample = 0; sample < AFR_SAMPLE_COUNT; sample++) {
-            int raw;
-            esp_err_t err = adc_oneshot_read(afr_adc_handle, AFR_ADC_CHANNEL, &raw);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "AFR ADC read failed: %s", esp_err_to_name(err));
-                sample_valid = false;
-                break;
-            }
-            raw_sum += (uint32_t)raw;
-        }
-
-        if (sample_valid) {
-            float raw_average = (float)raw_sum / AFR_SAMPLE_COUNT;
-            float adc_voltage = (raw_average / ADC_MAX) * ADC_VREF;
-            float wideband_voltage = adc_voltage * AFR_DIVIDER_GAIN;
-            float afr = (2.3750f * wideband_voltage) + 7.3125f + AFR_OFFSET;
-
-            if (afr < 7.0f) afr = 7.0f;
-            if (afr > 22.0f) afr = 22.0f;
-
-            filtered_afr += AFR_FILTER_ALPHA * (afr - filtered_afr);
-            can_data.air_fuel_ratio = filtered_afr;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(AFR_UPDATE_PERIOD_MS));
-    }
 }
 
 static void uart_init(uart_port_t uart_num, int tx_pin, int rx_pin, int buffer_size, int baud)
@@ -233,9 +205,12 @@ static void can_mapping_task(void *arg)
 
         g_gauge_data.water_temp_f = can_data.coolant_temp_f;
         g_gauge_data.oil_temp_f = can_data.oil_temp_f;
-        g_gauge_data.oil_pressure_psi = can_data.oil_pressure_psi;
         g_gauge_data.boost_psi = can_data.boost_psi;
-        g_gauge_data.afr = can_data.air_fuel_ratio;
+        g_gauge_data.lambda = can_data.lambda;
+        g_gauge_data.lambda_target = can_data.lambda_target;
+        g_gauge_data.temperatures_valid = can_data.temperatures_valid;
+        g_gauge_data.lambda_valid = can_data.lambda_valid;
+        g_gauge_data.lambda_target_valid = can_data.lambda_target_valid;
 
         if (now_ms - last_tx_ms >= 20) {
             last_tx_ms = now_ms;
@@ -248,10 +223,12 @@ static void can_mapping_task(void *arg)
             gauge_payload_t *payload = (gauge_payload_t *)&packet[2];
             payload->oil_temp = (uint16_t)(g_gauge_data.oil_temp_f * 10.0f);
             payload->water_temp = (uint16_t)(g_gauge_data.water_temp_f * 10.0f);
-            payload->oil_pressure = (uint16_t)(g_gauge_data.oil_pressure_psi * 10.0f);
+            payload->oil_pressure = 0;
             payload->fuel_pressure = (uint16_t)(g_gauge_data.fuel_pressure_psi * 10.0f);
             payload->fuel_level = (uint16_t)(g_gauge_data.fuel_level_pct * 10.0f);
-            payload->afr = (uint16_t)(g_gauge_data.afr * 10.0f);
+            payload->afr = g_gauge_data.lambda_valid
+                               ? (uint16_t)(g_gauge_data.lambda * 14.7f * 10.0f)
+                               : 0;
             payload->boost = (int16_t)(g_gauge_data.boost_psi * 10.0f);
             payload->lap_time_ms = 0;
             payload->lap_delta_ms = 0;
@@ -269,7 +246,6 @@ static void can_mapping_task(void *arg)
 
 void cluster_app_start(void)
 {
-    afr_adc_init();
     odometer_init();
     ui_init();
     lv_timer_create(gauge_timer, 10, NULL);
@@ -280,6 +256,5 @@ void cluster_app_start(void)
     canbus_init();
     xTaskCreatePinnedToCore(canbus_task, "can_rx", 4096, NULL, 10, NULL, 0);
     xTaskCreatePinnedToCore(can_mapping_task, "can_mapping_task", 4096, NULL, 10, NULL, 1);
-    xTaskCreatePinnedToCore(afr_adc_task, "afr_adc_task", 3072, NULL, 5, NULL, 1);
     xTaskCreatePinnedToCore(save_miles_task, "save_miles_task", 2048, NULL, 4, NULL, 0);
 }

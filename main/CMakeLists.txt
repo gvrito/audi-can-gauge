@@ -5,7 +5,6 @@ idf_component_register(
         "tach_ui/ui.c"
         "tach_ui/screens/ui_Screen1.c"
         "tach_ui/images/ui_img_audi_loader.c"
-        "tach_ui/fonts/ui_font_DotoLarge.c"
         "tach_ui/boot/boot_screen.c"
         "tach_ui/components/ui_comp_hook.c"
         "tach_ui/ui_helpers.c"
@@ -20,7 +19,6 @@ idf_component_register(
         "odometer"
     REQUIRES
         driver
-        esp_adc
         esp_timer
         lvgl
         nvs_flash

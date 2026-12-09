@@ -6,6 +6,8 @@
 #ifndef UI_SCREEN1_H
 #define UI_SCREEN1_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -16,9 +18,12 @@ extern void ui_Screen1_screen_destroy(void);
 extern lv_obj_t *ui_Screen1;
 extern lv_obj_t *ui_boost_meter;
 extern lv_meter_indicator_t *ui_boost_needle;
-extern lv_obj_t *ui_label_afr_value;
-extern lv_obj_t *ui_label_oil_pressure_value;
+extern lv_obj_t *ui_label_mixture_title;
+extern lv_obj_t *ui_label_mixture_value;
+extern lv_obj_t *ui_label_target_value;
+extern lv_obj_t *ui_label_coolant_temp_value;
 extern lv_obj_t *ui_label_oil_temp_value;
+extern bool ui_is_lambda_mode(void);
 
 // CUSTOM VARIABLES
 

@@ -1,6 +1,7 @@
 #ifndef CANBUS_H
 #define CANBUS_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "driver/twai.h"
 
@@ -8,9 +9,12 @@ typedef struct {
     float speed_kph;
     float coolant_temp_f;
     float oil_temp_f;
-    float oil_pressure_psi;
     float boost_psi;
-    float air_fuel_ratio; // Wideband ADC input; VW MLB profile has no AFR signal
+    float lambda;
+    float lambda_target;
+    bool temperatures_valid;
+    bool lambda_valid;
+    bool lambda_target_valid;
 } can_dash_data_t;
 
 extern volatile can_dash_data_t can_data;

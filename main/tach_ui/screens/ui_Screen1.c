@@ -9,13 +9,25 @@
 #define BOOST_METER_X ((DISPLAY_WIDTH - BOOST_METER_SIZE) / 2)
 #define BOOST_METER_Y 8
 #define BOOST_DIVIDER_Y 294
+#define DOUBLE_TAP_INTERVAL_MS 350
 
 lv_obj_t *ui_Screen1 = NULL;
 lv_obj_t *ui_boost_meter = NULL;
-lv_obj_t *ui_label_afr_value = NULL;
-lv_obj_t *ui_label_oil_pressure_value = NULL;
+lv_obj_t *ui_label_mixture_title = NULL;
+lv_obj_t *ui_label_mixture_value = NULL;
+static lv_obj_t *ui_label_target_title = NULL;
+lv_obj_t *ui_label_target_value = NULL;
+lv_obj_t *ui_label_coolant_temp_value = NULL;
 lv_obj_t *ui_label_oil_temp_value = NULL;
 lv_meter_indicator_t *ui_boost_needle = NULL;
+
+static bool lambda_mode;
+static uint32_t last_boost_page_tap;
+
+bool ui_is_lambda_mode(void)
+{
+    return lambda_mode;
+}
 
 static lv_obj_t *create_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
                               lv_coord_t y, lv_color_t color)
@@ -31,6 +43,13 @@ static lv_obj_t *create_label(lv_obj_t *parent, const char *text, const lv_font_
     lv_obj_align(label, LV_ALIGN_TOP_MID, 0, y);
     lv_obj_clear_flag(label, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     return label;
+}
+
+static void set_centered_zoom(lv_obj_t *label, lv_coord_t zoom)
+{
+    lv_obj_set_style_transform_pivot_x(label, lv_pct(50), LV_PART_MAIN);
+    lv_obj_set_style_transform_pivot_y(label, lv_pct(50), LV_PART_MAIN);
+    lv_obj_set_style_transform_zoom(label, zoom, LV_PART_MAIN);
 }
 
 static void style_tile(lv_obj_t *tile)
@@ -64,10 +83,28 @@ static void boost_meter_draw_event(lv_event_t *event)
     }
 }
 
+static void boost_page_click_event(lv_event_t *event)
+{
+    (void)event;
+    uint32_t now = lv_tick_get();
+
+    if (last_boost_page_tap != 0 &&
+        (uint32_t)(now - last_boost_page_tap) <= DOUBLE_TAP_INTERVAL_MS) {
+        lambda_mode = !lambda_mode;
+        last_boost_page_tap = 0;
+        lv_label_set_text(ui_label_mixture_title, lambda_mode ? "LAMBDA" : "AFR");
+        return;
+    }
+
+    last_boost_page_tap = now;
+}
+
 static void create_boost_page(lv_obj_t *tile)
 {
     style_tile(tile);
     create_divider(tile, BOOST_DIVIDER_Y);
+    lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(tile, boost_page_click_event, LV_EVENT_CLICKED, NULL);
 
     const lv_color_t white = lv_color_white();
     const lv_color_t red = lv_color_hex(0xF20D18);
@@ -117,31 +154,39 @@ static void create_boost_page(lv_obj_t *tile)
     lv_obj_set_style_text_letter_space(boost_title, 2, LV_PART_MAIN);
     create_label(tile, "PSI", &lv_font_montserrat_16, 255, white);
 
-    lv_obj_t *afr_title = create_label(tile, "AFR", &lv_font_montserrat_16, 300, white);
-    lv_obj_set_style_text_letter_space(afr_title, 3, LV_PART_MAIN);
-    ui_label_afr_value = create_label(tile, "--.-", &ui_font_DotoLarge, 322, white);
+    ui_label_mixture_title = create_label(tile, "AFR", &lv_font_montserrat_16, 298, white);
+    lv_obj_set_style_text_letter_space(ui_label_mixture_title, 3, LV_PART_MAIN);
+    ui_label_mixture_value = create_label(tile, "--.-", &lv_font_montserrat_48, 325, white);
+    set_centered_zoom(ui_label_mixture_value, 340);
+    ui_label_target_title = create_label(tile, "TARGET", &lv_font_montserrat_14, 397, white);
+    ui_label_target_value = create_label(tile, "--.-", &lv_font_montserrat_28, 420, white);
+    set_centered_zoom(ui_label_target_value, 320);
 }
 
-static void create_oil_page(lv_obj_t *tile)
+static void create_temperature_page(lv_obj_t *tile)
 {
     style_tile(tile);
     create_divider(tile, DISPLAY_HEIGHT / 2);
 
     const lv_color_t white = lv_color_white();
 
-    lv_obj_t *pressure_title = create_label(tile, "OIL PRESSURE", &lv_font_montserrat_16, 20, white);
-    lv_obj_set_style_text_letter_space(pressure_title, 2, LV_PART_MAIN);
-    ui_label_oil_pressure_value = create_label(tile, "--.-", &ui_font_DotoLarge, 53, white);
-    create_label(tile, "PSI", &lv_font_montserrat_16, 177, white);
+    ui_label_coolant_temp_value = create_label(tile, "--", &lv_font_montserrat_48, 70, white);
+    set_centered_zoom(ui_label_coolant_temp_value, 460);
+
+    lv_obj_t *coolant_title = create_label(tile, "COOLANT TEMPERATURE", &lv_font_montserrat_16, 204, white);
+    lv_obj_set_style_text_letter_space(coolant_title, 2, LV_PART_MAIN);
 
     lv_obj_t *temp_title = create_label(tile, "OIL TEMPERATURE", &lv_font_montserrat_16, 252, white);
     lv_obj_set_style_text_letter_space(temp_title, 2, LV_PART_MAIN);
-    ui_label_oil_temp_value = create_label(tile, "--", &ui_font_DotoLarge, 291, white);
-    create_label(tile, "\xC2\xB0" "C", &lv_font_montserrat_16, 411, white);
+    ui_label_oil_temp_value = create_label(tile, "--", &lv_font_montserrat_48, 335, white);
+    set_centered_zoom(ui_label_oil_temp_value, 460);
 }
 
 void ui_Screen1_screen_init(void)
 {
+    lambda_mode = false;
+    last_boost_page_tap = 0;
+
     ui_Screen1 = lv_obj_create(NULL);
     lv_obj_set_style_bg_color(ui_Screen1, lv_color_black(), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(ui_Screen1, LV_OPA_COVER, LV_PART_MAIN);
@@ -159,9 +204,9 @@ void ui_Screen1_screen_init(void)
     lv_obj_set_style_pad_all(tileview, 0, LV_PART_MAIN);
 
     lv_obj_t *boost_tile = lv_tileview_add_tile(tileview, 0, 0, LV_DIR_RIGHT);
-    lv_obj_t *oil_tile = lv_tileview_add_tile(tileview, 1, 0, LV_DIR_LEFT);
+    lv_obj_t *temperature_tile = lv_tileview_add_tile(tileview, 1, 0, LV_DIR_LEFT);
     create_boost_page(boost_tile);
-    create_oil_page(oil_tile);
+    create_temperature_page(temperature_tile);
 }
 
 void ui_Screen1_screen_destroy(void)
@@ -173,7 +218,10 @@ void ui_Screen1_screen_destroy(void)
     ui_Screen1 = NULL;
     ui_boost_meter = NULL;
     ui_boost_needle = NULL;
-    ui_label_afr_value = NULL;
-    ui_label_oil_pressure_value = NULL;
+    ui_label_mixture_title = NULL;
+    ui_label_mixture_value = NULL;
+    ui_label_target_title = NULL;
+    ui_label_target_value = NULL;
+    ui_label_coolant_temp_value = NULL;
     ui_label_oil_temp_value = NULL;
 }

@@ -1,12 +1,15 @@
 #include "canbus.h"
 
 #include "driver/twai.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 
+#include <stddef.h>
 
 static const char *TAG = "CANBUS";
+static int64_t temperatures_last_update_us;
 
 static const int can_rates[] = {
     1000000,
@@ -24,6 +27,14 @@ static const int can_rates[] = {
 
 #define CAN_TX GPIO_NUM_43
 #define CAN_RX GPIO_NUM_44
+#define ENGINE_ECU_REQUEST_ID 0x7E0
+#define ENGINE_ECU_RESPONSE_ID 0x7E8
+#define MODE22_LAMBDA_DID 0x10C0
+#define MODE22_LAMBDA_TARGET_DID 0xF444
+#define MODE22_QUERY_INTERVAL_US 100000
+#define MODE22_RESPONSE_TIMEOUT_US 300000
+#define MODE22_DATA_TIMEOUT_US 1000000
+#define CAN_SIGNAL_DATA_TIMEOUT_US 1000000
 #define BAR_TO_PSI 14.5037738f
 #define ATMOSPHERIC_PRESSURE_BAR 1.0f
 
@@ -60,9 +71,7 @@ void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
             can_data.speed_kph = extract_little_endian(data, 32, 16) * 0.01f;
             break;
 
-        case 0x107: // Motor_04: oil pressure in bar; charge pressure in bar
-            can_data.oil_pressure_psi =
-                extract_little_endian(data, 16, 8) * (0.04f * BAR_TO_PSI);
+        case 0x107: // Motor_04: charge pressure in bar
             can_data.boost_psi = (
                 extract_little_endian(data, 39, 9) * 0.01f - ATMOSPHERIC_PRESSURE_BAR
             ) * BAR_TO_PSI;
@@ -73,9 +82,41 @@ void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
             uint32_t coolant_temp_raw = extract_little_endian(data, 24, 8);
             can_data.oil_temp_f = oil_temp_c * 1.8f + 32.0f;
             can_data.coolant_temp_f = (coolant_temp_raw * 0.75f - 48.0f) * 1.8f + 32.0f;
+            temperatures_last_update_us = esp_timer_get_time();
+            can_data.temperatures_valid = true;
             break;
         }
     }
+}
+
+static bool process_mode22_response(const twai_message_t *message, uint16_t expected_did)
+{
+    if (message->identifier != ENGINE_ECU_RESPONSE_ID || message->extd || message->rtr ||
+        message->data_length_code < 7 || (message->data[0] & 0xF0U) != 0 ||
+        (message->data[0] & 0x0FU) < 5 || message->data[1] != 0x62 ||
+        (((uint16_t)message->data[2] << 8) | message->data[3]) != expected_did) {
+        return false;
+    }
+
+    uint16_t raw = ((uint16_t)message->data[4] << 8) | message->data[5];
+    float value = expected_did == MODE22_LAMBDA_DID
+                      ? (float)raw / 1024.0f
+                      : (float)raw / 32768.0f;
+    if (value <= 0.0f || value > 2.0f) {
+        ESP_LOGW(TAG, "Ignoring out-of-range Mode 22 value for DID 0x%04X: %.3f",
+                 expected_did, value);
+        return false;
+    }
+
+    if (expected_did == MODE22_LAMBDA_DID) {
+        can_data.lambda = value;
+        can_data.lambda_valid = true;
+    } else {
+        can_data.lambda_target = value;
+        can_data.lambda_target_valid = true;
+    }
+
+    return true;
 }
 
 
@@ -187,13 +228,98 @@ void canbus_init(void)
 // =======================================================
 
 void canbus_task(void *arg){
+    (void)arg;
     twai_message_t message;
+    const uint16_t dids[] = {MODE22_LAMBDA_DID, MODE22_LAMBDA_TARGET_DID};
+    size_t next_did = 0;
+    uint16_t pending_did = 0;
+    bool waiting_for_response = false;
+    bool timeout_logged[2] = {false, false};
+    bool negative_response_logged[2] = {false, false};
+    int64_t next_query_us = 0;
+    int64_t response_deadline_us = 0;
+    int64_t lambda_last_update_us = 0;
+    int64_t lambda_target_last_update_us = 0;
 
     while (1){
-        if (twai_receive(&message, pdMS_TO_TICKS(10)) == ESP_OK){
-            if (!message.extd && !message.rtr) {
+        int64_t now_us = esp_timer_get_time();
+        if (twai_receive(&message, pdMS_TO_TICKS(10)) == ESP_OK) {
+            if (message.identifier == ENGINE_ECU_RESPONSE_ID &&
+                process_mode22_response(&message, pending_did)) {
+                if (pending_did == MODE22_LAMBDA_DID) {
+                    lambda_last_update_us = now_us;
+                    timeout_logged[0] = false;
+                    negative_response_logged[0] = false;
+                } else {
+                    lambda_target_last_update_us = now_us;
+                    timeout_logged[1] = false;
+                    negative_response_logged[1] = false;
+                }
+                waiting_for_response = false;
+                next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+            } else if (waiting_for_response &&
+                       message.identifier == ENGINE_ECU_RESPONSE_ID &&
+                       !message.extd && !message.rtr &&
+                       message.data_length_code >= 4 &&
+                       (message.data[0] & 0x0FU) >= 3 &&
+                       message.data[1] == 0x7F && message.data[2] == 0x22) {
+                size_t did_index = pending_did == MODE22_LAMBDA_DID ? 0 : 1;
+                if (!negative_response_logged[did_index]) {
+                    ESP_LOGW(TAG, "ECU rejected Mode 22 DID 0x%04X (NRC 0x%02X)",
+                             pending_did, message.data[3]);
+                    negative_response_logged[did_index] = true;
+                }
+                waiting_for_response = false;
+                next_query_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+            } else if (!message.extd && !message.rtr) {
                 process_can_frame(message.identifier, message.data, message.data_length_code);
             }
+        }
+
+        now_us = esp_timer_get_time();
+        if (temperatures_last_update_us == 0 ||
+            now_us - temperatures_last_update_us > CAN_SIGNAL_DATA_TIMEOUT_US) {
+            can_data.temperatures_valid = false;
+        }
+
+        if (waiting_for_response && now_us >= response_deadline_us) {
+            size_t did_index = pending_did == MODE22_LAMBDA_DID ? 0 : 1;
+            if (!timeout_logged[did_index]) {
+                ESP_LOGW(TAG, "No Mode 22 response for DID 0x%04X", pending_did);
+                timeout_logged[did_index] = true;
+            }
+            waiting_for_response = false;
+            next_query_us = now_us;
+        }
+
+        if (!waiting_for_response && now_us >= next_query_us) {
+            pending_did = dids[next_did];
+            next_did = (next_did + 1) % (sizeof(dids) / sizeof(dids[0]));
+
+            twai_message_t request = {0};
+            request.identifier = ENGINE_ECU_REQUEST_ID;
+            request.data_length_code = 8;
+            request.data[0] = 0x03;
+            request.data[1] = 0x22;
+            request.data[2] = (uint8_t)(pending_did >> 8);
+            request.data[3] = (uint8_t)pending_did;
+
+            if (twai_transmit(&request, 0) == ESP_OK) {
+                waiting_for_response = true;
+                response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+                next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+            } else {
+                ESP_LOGW(TAG, "Failed to queue Mode 22 request for DID 0x%04X", pending_did);
+                next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+            }
+        }
+
+        if (lambda_last_update_us == 0 || now_us - lambda_last_update_us > MODE22_DATA_TIMEOUT_US) {
+            can_data.lambda_valid = false;
+        }
+        if (lambda_target_last_update_us == 0 ||
+            now_us - lambda_target_last_update_us > MODE22_DATA_TIMEOUT_US) {
+            can_data.lambda_target_valid = false;
         }
     }
 }
