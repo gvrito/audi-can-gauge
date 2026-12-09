@@ -29,6 +29,8 @@ static const int can_rates[] = {
 #define CAN_RX GPIO_NUM_44
 #define ENGINE_ECU_REQUEST_ID 0x7E0
 #define ENGINE_ECU_RESPONSE_ID 0x7E8
+#define MODE22_ENGINE_SPEED_DID 0xF40C
+#define MODE22_GEAR_DID 0x210F
 #define MODE22_LAMBDA_DID 0x10C0
 #define MODE22_LAMBDA_TARGET_DID 0xF444
 #define MODE22_QUERY_INTERVAL_US 100000
@@ -99,21 +101,54 @@ static bool process_mode22_response(const twai_message_t *message, uint16_t expe
     }
 
     uint16_t raw = ((uint16_t)message->data[4] << 8) | message->data[5];
-    float value = expected_did == MODE22_LAMBDA_DID
-                      ? (float)raw / 1024.0f
-                      : (float)raw / 32768.0f;
-    if (value <= 0.0f || value > 2.0f) {
-        ESP_LOGW(TAG, "Ignoring out-of-range Mode 22 value for DID 0x%04X: %.3f",
-                 expected_did, value);
-        return false;
-    }
+    switch (expected_did) {
+        case MODE22_ENGINE_SPEED_DID: {
+            uint32_t rpm = raw / 4U;
+            if (rpm > 10000U) {
+                ESP_LOGW(TAG, "Ignoring out-of-range engine speed: %lu rpm",
+                         (unsigned long)rpm);
+                return false;
+            }
+            can_data.engine_rpm = (uint16_t)rpm;
+            can_data.engine_rpm_valid = true;
+            break;
+        }
 
-    if (expected_did == MODE22_LAMBDA_DID) {
-        can_data.lambda = value;
-        can_data.lambda_valid = true;
-    } else {
-        can_data.lambda_target = value;
-        can_data.lambda_target_valid = true;
+        case MODE22_GEAR_DID:
+            if (raw > 6U) {
+                ESP_LOGW(TAG, "Ignoring out-of-range gear value: %u", (unsigned)raw);
+                return false;
+            }
+            can_data.gear = (uint8_t)raw;
+            can_data.gear_valid = true;
+            break;
+
+        case MODE22_LAMBDA_DID: {
+            float lambda = (float)raw / 1024.0f;
+            if (lambda <= 0.0f || lambda > 2.0f) {
+                ESP_LOGW(TAG, "Ignoring out-of-range Mode 22 value for DID 0x%04X: %.3f",
+                         expected_did, lambda);
+                return false;
+            }
+            can_data.lambda = lambda;
+            can_data.lambda_valid = true;
+            break;
+        }
+
+        case MODE22_LAMBDA_TARGET_DID: {
+            float lambda_target = (float)raw / 32768.0f;
+            if (lambda_target <= 0.0f || lambda_target > 2.0f) {
+                ESP_LOGW(TAG, "Ignoring out-of-range Mode 22 value for DID 0x%04X: %.3f",
+                         expected_did, lambda_target);
+                return false;
+            }
+            can_data.lambda_target = lambda_target;
+            can_data.lambda_target_valid = true;
+            break;
+        }
+
+        default:
+            return false;
     }
 
     return true;
@@ -230,14 +265,22 @@ void canbus_init(void)
 void canbus_task(void *arg){
     (void)arg;
     twai_message_t message;
-    const uint16_t dids[] = {MODE22_LAMBDA_DID, MODE22_LAMBDA_TARGET_DID};
+    const uint16_t dids[] = {
+        MODE22_ENGINE_SPEED_DID,
+        MODE22_GEAR_DID,
+        MODE22_LAMBDA_DID,
+        MODE22_LAMBDA_TARGET_DID
+    };
     size_t next_did = 0;
+    size_t pending_did_index = 0;
     uint16_t pending_did = 0;
     bool waiting_for_response = false;
-    bool timeout_logged[2] = {false, false};
-    bool negative_response_logged[2] = {false, false};
+    bool timeout_logged[4] = {false, false, false, false};
+    bool negative_response_logged[4] = {false, false, false, false};
     int64_t next_query_us = 0;
     int64_t response_deadline_us = 0;
+    int64_t engine_rpm_last_update_us = 0;
+    int64_t gear_last_update_us = 0;
     int64_t lambda_last_update_us = 0;
     int64_t lambda_target_last_update_us = 0;
 
@@ -246,15 +289,22 @@ void canbus_task(void *arg){
         if (twai_receive(&message, pdMS_TO_TICKS(10)) == ESP_OK) {
             if (message.identifier == ENGINE_ECU_RESPONSE_ID &&
                 process_mode22_response(&message, pending_did)) {
-                if (pending_did == MODE22_LAMBDA_DID) {
-                    lambda_last_update_us = now_us;
-                    timeout_logged[0] = false;
-                    negative_response_logged[0] = false;
-                } else {
-                    lambda_target_last_update_us = now_us;
-                    timeout_logged[1] = false;
-                    negative_response_logged[1] = false;
+                switch (pending_did) {
+                    case MODE22_ENGINE_SPEED_DID:
+                        engine_rpm_last_update_us = now_us;
+                        break;
+                    case MODE22_GEAR_DID:
+                        gear_last_update_us = now_us;
+                        break;
+                    case MODE22_LAMBDA_DID:
+                        lambda_last_update_us = now_us;
+                        break;
+                    case MODE22_LAMBDA_TARGET_DID:
+                        lambda_target_last_update_us = now_us;
+                        break;
                 }
+                timeout_logged[pending_did_index] = false;
+                negative_response_logged[pending_did_index] = false;
                 waiting_for_response = false;
                 next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
             } else if (waiting_for_response &&
@@ -263,11 +313,10 @@ void canbus_task(void *arg){
                        message.data_length_code >= 4 &&
                        (message.data[0] & 0x0FU) >= 3 &&
                        message.data[1] == 0x7F && message.data[2] == 0x22) {
-                size_t did_index = pending_did == MODE22_LAMBDA_DID ? 0 : 1;
-                if (!negative_response_logged[did_index]) {
+                if (!negative_response_logged[pending_did_index]) {
                     ESP_LOGW(TAG, "ECU rejected Mode 22 DID 0x%04X (NRC 0x%02X)",
                              pending_did, message.data[3]);
-                    negative_response_logged[did_index] = true;
+                    negative_response_logged[pending_did_index] = true;
                 }
                 waiting_for_response = false;
                 next_query_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
@@ -281,20 +330,28 @@ void canbus_task(void *arg){
             now_us - temperatures_last_update_us > CAN_SIGNAL_DATA_TIMEOUT_US) {
             can_data.temperatures_valid = false;
         }
+        if (engine_rpm_last_update_us == 0 ||
+            now_us - engine_rpm_last_update_us > MODE22_DATA_TIMEOUT_US) {
+            can_data.engine_rpm_valid = false;
+        }
+        if (gear_last_update_us == 0 ||
+            now_us - gear_last_update_us > MODE22_DATA_TIMEOUT_US) {
+            can_data.gear_valid = false;
+        }
 
         if (waiting_for_response && now_us >= response_deadline_us) {
-            size_t did_index = pending_did == MODE22_LAMBDA_DID ? 0 : 1;
-            if (!timeout_logged[did_index]) {
+            if (!timeout_logged[pending_did_index]) {
                 ESP_LOGW(TAG, "No Mode 22 response for DID 0x%04X", pending_did);
-                timeout_logged[did_index] = true;
+                timeout_logged[pending_did_index] = true;
             }
             waiting_for_response = false;
             next_query_us = now_us;
         }
 
         if (!waiting_for_response && now_us >= next_query_us) {
-            pending_did = dids[next_did];
-            next_did = (next_did + 1) % (sizeof(dids) / sizeof(dids[0]));
+            pending_did_index = next_did;
+            pending_did = dids[pending_did_index];
+            next_did = (pending_did_index + 1) % (sizeof(dids) / sizeof(dids[0]));
 
             twai_message_t request = {0};
             request.identifier = ENGINE_ECU_REQUEST_ID;

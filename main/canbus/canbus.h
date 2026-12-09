@@ -10,9 +10,13 @@ typedef struct {
     float coolant_temp_f;
     float oil_temp_f;
     float boost_psi;
+    uint16_t engine_rpm;
+    uint8_t gear;
     float lambda;
     float lambda_target;
     bool temperatures_valid;
+    bool engine_rpm_valid;
+    bool gear_valid;
     bool lambda_valid;
     bool lambda_target_valid;
 } can_dash_data_t;

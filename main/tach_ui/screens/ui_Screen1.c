@@ -12,14 +12,24 @@
 #define DOUBLE_TAP_INTERVAL_MS 350
 
 lv_obj_t *ui_Screen1 = NULL;
+lv_obj_t *ui_rpm_page = NULL;
+lv_obj_t *ui_tach_background = NULL;
+lv_obj_t *ui_tach_meter = NULL;
 lv_obj_t *ui_boost_meter = NULL;
+lv_obj_t *ui_label_gear_value = NULL;
+lv_obj_t *ui_label_boost_value = NULL;
 lv_obj_t *ui_label_mixture_title = NULL;
 lv_obj_t *ui_label_mixture_value = NULL;
 static lv_obj_t *ui_label_target_title = NULL;
 lv_obj_t *ui_label_target_value = NULL;
 lv_obj_t *ui_label_coolant_temp_value = NULL;
 lv_obj_t *ui_label_oil_temp_value = NULL;
+lv_obj_t *ui_coolant_temp_meter = NULL;
+lv_obj_t *ui_oil_temp_meter = NULL;
 lv_meter_indicator_t *ui_boost_needle = NULL;
+lv_meter_indicator_t *ui_tach_progress = NULL;
+lv_meter_indicator_t *ui_coolant_temp_needle = NULL;
+lv_meter_indicator_t *ui_oil_temp_needle = NULL;
 
 static bool lambda_mode;
 static uint32_t last_boost_page_tap;
@@ -70,6 +80,15 @@ static void create_divider(lv_obj_t *tile, lv_coord_t y)
     lv_obj_set_style_border_width(divider, 0, LV_PART_MAIN);
     lv_obj_set_style_radius(divider, 0, LV_PART_MAIN);
     lv_obj_clear_flag(divider, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *accent = lv_obj_create(tile);
+    lv_obj_set_size(accent, 28, 2);
+    lv_obj_align(accent, LV_ALIGN_TOP_MID, 0, y);
+    lv_obj_set_style_bg_color(accent, lv_color_hex(0xE52B3A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(accent, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(accent, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(accent, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(accent, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 }
 
 static void boost_meter_draw_event(lv_event_t *event)
@@ -80,6 +99,11 @@ static void boost_meter_draw_event(lv_event_t *event)
     if (part != NULL && part->type == LV_METER_DRAW_PART_TICK && part->text != NULL &&
         part->id % 4 == 0 && part->id / 4 < sizeof(labels) / sizeof(labels[0])) {
         snprintf(part->text, 16, "%s", labels[part->id / 4]);
+    }
+
+    if (part != NULL && part->type == LV_METER_DRAW_PART_TICK && part->value >= 22 &&
+        part->label_dsc != NULL) {
+        part->label_dsc->color = lv_color_hex(0xE52B3A);
     }
 }
 
@@ -106,15 +130,15 @@ static void create_boost_page(lv_obj_t *tile)
     lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(tile, boost_page_click_event, LV_EVENT_CLICKED, NULL);
 
-    const lv_color_t white = lv_color_white();
-    const lv_color_t red = lv_color_hex(0xF20D18);
+    const lv_color_t white = lv_color_hex(0xF2F2EF);
+    const lv_color_t red = lv_color_hex(0xFF3043);
 
     lv_obj_t *outer_arc = lv_arc_create(tile);
-    lv_obj_set_size(outer_arc, BOOST_METER_SIZE, BOOST_METER_SIZE);
-    lv_obj_set_pos(outer_arc, BOOST_METER_X, BOOST_METER_Y);
+    lv_obj_set_size(outer_arc, 412, 412);
+    lv_obj_set_pos(outer_arc, (DISPLAY_WIDTH - 412) / 2, 1);
     lv_arc_set_bg_angles(outer_arc, 180, 360);
-    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(0x303030), LV_PART_MAIN);
-    lv_obj_set_style_arc_width(outer_arc, 2, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(outer_arc, lv_color_hex(0x55585B), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(outer_arc, 3, LV_PART_MAIN);
     lv_obj_set_style_arc_opa(outer_arc, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_arc_opa(outer_arc, LV_OPA_TRANSP, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(outer_arc, LV_OPA_TRANSP, LV_PART_KNOB);
@@ -129,15 +153,19 @@ static void create_boost_page(lv_obj_t *tile)
     lv_obj_set_style_pad_all(ui_boost_meter, 0, LV_PART_MAIN);
     lv_obj_set_style_text_color(ui_boost_meter, white, LV_PART_TICKS);
     lv_obj_set_style_text_font(ui_boost_meter, &lv_font_montserrat_16, LV_PART_TICKS);
-    lv_obj_set_style_line_color(ui_boost_meter, white, LV_PART_TICKS);
+    lv_obj_set_style_line_color(ui_boost_meter, lv_color_hex(0xD6D8D8), LV_PART_TICKS);
     lv_obj_clear_flag(ui_boost_meter, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(ui_boost_meter, boost_meter_draw_event, LV_EVENT_DRAW_PART_BEGIN, NULL);
 
     lv_meter_scale_t *scale = lv_meter_add_scale(ui_boost_meter);
     lv_meter_set_scale_range(ui_boost_meter, scale, BOOST_MIN_PSI, BOOST_MAX_PSI, 180, 180);
-    lv_meter_set_scale_ticks(ui_boost_meter, scale, 25, 2, 8, white);
-    lv_meter_set_scale_major_ticks(ui_boost_meter, scale, 4, 3, 16, white, 31);
-    ui_boost_needle = lv_meter_add_needle_line(ui_boost_meter, scale, 6, red, -48);
+    lv_meter_set_scale_ticks(ui_boost_meter, scale, 25, 2, 9, lv_color_hex(0xD6D8D8));
+    lv_meter_set_scale_major_ticks(ui_boost_meter, scale, 4, 3, 18, white, 31);
+    lv_meter_indicator_t *redline = lv_meter_add_scale_lines(
+        ui_boost_meter, scale, red, red, true, 2);
+    lv_meter_set_indicator_start_value(ui_boost_meter, redline, 22);
+    lv_meter_set_indicator_end_value(ui_boost_meter, redline, BOOST_MAX_PSI);
+    ui_boost_needle = lv_meter_add_needle_line(ui_boost_meter, scale, 7, red, -48);
     lv_meter_set_indicator_value(ui_boost_meter, ui_boost_needle, 0);
 
     lv_obj_t *hub = lv_obj_create(tile);
@@ -146,13 +174,23 @@ static void create_boost_page(lv_obj_t *tile)
     lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, LV_PART_MAIN);
     lv_obj_set_style_bg_color(hub, lv_color_black(), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_color(hub, white, LV_PART_MAIN);
+    lv_obj_set_style_border_color(hub, lv_color_hex(0xA8AAAC), LV_PART_MAIN);
     lv_obj_set_style_border_width(hub, 3, LV_PART_MAIN);
     lv_obj_clear_flag(hub, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
 
-    lv_obj_t *boost_title = create_label(tile, "BOOST", &lv_font_montserrat_16, 231, white);
-    lv_obj_set_style_text_letter_space(boost_title, 2, LV_PART_MAIN);
-    create_label(tile, "PSI", &lv_font_montserrat_16, 255, white);
+    lv_obj_t *hub_core = lv_obj_create(tile);
+    lv_obj_set_size(hub_core, 12, 12);
+    lv_obj_align(hub_core, LV_ALIGN_TOP_MID, 0, BOOST_METER_Y + BOOST_METER_SIZE / 2 - 6);
+    lv_obj_set_style_radius(hub_core, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(hub_core, red, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(hub_core, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(hub_core, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(hub_core, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *boost_title = create_label(tile, "BOOST", &lv_font_montserrat_14, 220, white);
+    lv_obj_set_style_text_letter_space(boost_title, 3, LV_PART_MAIN);
+    ui_label_boost_value = create_label(tile, "0.0", &lv_font_montserrat_28, 238, white);
+    create_label(tile, "PSI", &lv_font_montserrat_14, 270, lv_color_hex(0xB6B8BA));
 
     ui_label_mixture_title = create_label(tile, "AFR", &lv_font_montserrat_16, 298, white);
     lv_obj_set_style_text_letter_space(ui_label_mixture_title, 3, LV_PART_MAIN);
@@ -163,6 +201,140 @@ static void create_boost_page(lv_obj_t *tile)
     set_centered_zoom(ui_label_target_value, 320);
 }
 
+static void create_rpm_page(lv_obj_t *tile)
+{
+    style_tile(tile);
+    ui_rpm_page = tile;
+
+    const lv_color_t white = lv_color_hex(0xF2F2EF);
+    const lv_color_t red = lv_color_hex(0xFF3043);
+
+    ui_tach_background = lv_obj_create(tile);
+    lv_obj_set_size(ui_tach_background, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    lv_obj_align(ui_tach_background, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(ui_tach_background, lv_color_hex(0xD40020), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ui_tach_background, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ui_tach_background, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(ui_tach_background, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(ui_tach_background, 0, LV_PART_MAIN);
+    lv_obj_add_flag(ui_tach_background, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(ui_tach_background, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    ui_tach_meter = lv_meter_create(tile);
+    lv_obj_set_size(ui_tach_meter, 440, 440);
+    lv_obj_align(ui_tach_meter, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_opa(ui_tach_meter, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ui_tach_meter, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(ui_tach_meter, 0, LV_PART_MAIN);
+    lv_obj_remove_style(ui_tach_meter, NULL, LV_PART_INDICATOR);
+    lv_obj_set_style_width(ui_tach_meter, 0, LV_PART_INDICATOR);
+    lv_obj_set_style_height(ui_tach_meter, 0, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(ui_tach_meter, LV_OPA_TRANSP, LV_PART_INDICATOR);
+    lv_obj_clear_flag(ui_tach_meter, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_meter_scale_t *scale = lv_meter_add_scale(ui_tach_meter);
+    lv_meter_set_scale_range(ui_tach_meter, scale, 0, UI_TACH_MAX_RPM, 270, 135);
+
+    lv_meter_indicator_t *tach_track = lv_meter_add_arc(
+        ui_tach_meter, scale, 5, lv_color_hex(0x414141), 0);
+    lv_meter_set_indicator_start_value(ui_tach_meter, tach_track, 0);
+    lv_meter_set_indicator_end_value(ui_tach_meter, tach_track, UI_TACH_MAX_RPM);
+
+    ui_tach_progress = lv_meter_add_arc(ui_tach_meter, scale, 5, white, 0);
+    lv_meter_set_indicator_start_value(ui_tach_meter, ui_tach_progress, 0);
+    lv_meter_set_indicator_end_value(ui_tach_meter, ui_tach_progress, 0);
+
+    lv_meter_indicator_t *redline_arc = lv_meter_add_arc(ui_tach_meter, scale, 7, red, 0);
+    lv_meter_set_indicator_start_value(ui_tach_meter, redline_arc, UI_TACH_REDLINE_RPM);
+    lv_meter_set_indicator_end_value(ui_tach_meter, redline_arc, UI_TACH_MAX_RPM);
+
+    ui_label_gear_value = lv_label_create(tile);
+    lv_label_set_text(ui_label_gear_value, "--");
+    lv_obj_set_width(ui_label_gear_value, DISPLAY_WIDTH);
+    lv_obj_set_style_text_align(ui_label_gear_value, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_set_style_text_color(ui_label_gear_value, white, LV_PART_MAIN);
+    lv_obj_set_style_text_font(ui_label_gear_value, &lv_font_montserrat_48, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ui_label_gear_value, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_opa(ui_label_gear_value, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_transform_pivot_x(ui_label_gear_value, lv_pct(50), LV_PART_MAIN);
+    lv_obj_set_style_transform_pivot_y(ui_label_gear_value, lv_pct(50), LV_PART_MAIN);
+    lv_obj_set_style_transform_zoom(ui_label_gear_value, 1280, LV_PART_MAIN);
+    lv_obj_align(ui_label_gear_value, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_clear_flag(ui_label_gear_value, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+}
+
+static lv_obj_t *create_temperature_meter(lv_obj_t *tile, lv_coord_t y, uint32_t rotation,
+                                          int32_t min_value, int32_t max_value,
+                                          int32_t cold_end, int32_t hot_start,
+                                          uint16_t tick_count, uint16_t major_nth,
+                                          int32_t center_mark, bool show_temp_zones,
+                                          lv_meter_indicator_t **needle)
+{
+    const lv_color_t white = lv_color_hex(0xF2F2EF);
+    const lv_color_t red = lv_color_hex(0xFF3043);
+    const lv_color_t cool = lv_color_hex(0x59B9C9);
+    const lv_coord_t size = 270;
+
+    lv_obj_t *meter = lv_meter_create(tile);
+    lv_obj_set_size(meter, size, size);
+    lv_obj_set_pos(meter, (DISPLAY_WIDTH - size) / 2, y);
+    lv_obj_set_style_bg_opa(meter, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(meter, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(meter, 0, LV_PART_MAIN);
+    lv_obj_set_style_text_color(meter, white, LV_PART_TICKS);
+    lv_obj_set_style_text_font(meter, &lv_font_montserrat_16, LV_PART_TICKS);
+    lv_obj_set_style_line_color(meter, lv_color_hex(0xD6D8D8), LV_PART_TICKS);
+    lv_obj_clear_flag(meter, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_meter_scale_t *scale = lv_meter_add_scale(meter);
+    lv_meter_set_scale_range(meter, scale, min_value, max_value, 180, rotation);
+    lv_meter_set_scale_ticks(meter, scale, tick_count, 2, 8, lv_color_hex(0xD6D8D8));
+    lv_meter_set_scale_major_ticks(meter, scale, major_nth, 3, 16, white, 22);
+
+    if (show_temp_zones) {
+        lv_meter_indicator_t *cold_zone = lv_meter_add_scale_lines(
+            meter, scale, cool, cool, true, 1);
+        lv_meter_set_indicator_start_value(meter, cold_zone, min_value);
+        lv_meter_set_indicator_end_value(meter, cold_zone, cold_end);
+
+        lv_meter_indicator_t *hot_zone = lv_meter_add_scale_lines(
+            meter, scale, red, red, true, 1);
+        lv_meter_set_indicator_start_value(meter, hot_zone, hot_start);
+        lv_meter_set_indicator_end_value(meter, hot_zone, max_value);
+    }
+
+    if (center_mark >= min_value && center_mark <= max_value) {
+        lv_meter_indicator_t *marker = lv_meter_add_scale_lines(
+            meter, scale, red, red, true, 2);
+        lv_meter_set_indicator_start_value(meter, marker, center_mark);
+        lv_meter_set_indicator_end_value(meter, marker, center_mark);
+    }
+
+    *needle = lv_meter_add_needle_line(meter, scale, 5, red, -30);
+    lv_meter_set_indicator_value(meter, *needle, min_value);
+
+    lv_obj_t *hub = lv_obj_create(tile);
+    lv_obj_set_size(hub, 22, 22);
+    lv_obj_align(hub, LV_ALIGN_TOP_MID, 0, y + size / 2 - 11);
+    lv_obj_set_style_radius(hub, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(hub, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(hub, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(hub, lv_color_hex(0xA8AAAC), LV_PART_MAIN);
+    lv_obj_set_style_border_width(hub, 2, LV_PART_MAIN);
+    lv_obj_clear_flag(hub, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t *hub_core = lv_obj_create(tile);
+    lv_obj_set_size(hub_core, 8, 8);
+    lv_obj_align(hub_core, LV_ALIGN_TOP_MID, 0, y + size / 2 - 4);
+    lv_obj_set_style_radius(hub_core, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(hub_core, red, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(hub_core, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(hub_core, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(hub_core, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    return meter;
+}
+
 static void create_temperature_page(lv_obj_t *tile)
 {
     style_tile(tile);
@@ -170,16 +342,20 @@ static void create_temperature_page(lv_obj_t *tile)
 
     const lv_color_t white = lv_color_white();
 
-    ui_label_coolant_temp_value = create_label(tile, "--", &lv_font_montserrat_48, 70, white);
-    set_centered_zoom(ui_label_coolant_temp_value, 460);
+    ui_coolant_temp_meter = create_temperature_meter(
+        tile, 0, 180, 70, 120, 75, 110, 11, 2, 95, true,
+        &ui_coolant_temp_needle);
+    ui_oil_temp_meter = create_temperature_meter(
+        tile, 196, 0, 60, 140, 80, 120, 17, 2, 100, true,
+        &ui_oil_temp_needle);
 
-    lv_obj_t *coolant_title = create_label(tile, "COOLANT TEMPERATURE", &lv_font_montserrat_16, 204, white);
+    ui_label_coolant_temp_value = create_label(tile, "--", &lv_font_montserrat_48, 147, white);
+    lv_obj_t *coolant_title = create_label(tile, "COOLANT", &lv_font_montserrat_14, 208, white);
     lv_obj_set_style_text_letter_space(coolant_title, 2, LV_PART_MAIN);
 
-    lv_obj_t *temp_title = create_label(tile, "OIL TEMPERATURE", &lv_font_montserrat_16, 252, white);
+    lv_obj_t *temp_title = create_label(tile, "OIL TEMPERATURE", &lv_font_montserrat_14, 238, white);
     lv_obj_set_style_text_letter_space(temp_title, 2, LV_PART_MAIN);
-    ui_label_oil_temp_value = create_label(tile, "--", &lv_font_montserrat_48, 335, white);
-    set_centered_zoom(ui_label_oil_temp_value, 460);
+    ui_label_oil_temp_value = create_label(tile, "--", &lv_font_montserrat_48, 258, white);
 }
 
 void ui_Screen1_screen_init(void)
@@ -203,10 +379,13 @@ void ui_Screen1_screen_init(void)
     lv_obj_set_style_border_width(tileview, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(tileview, 0, LV_PART_MAIN);
 
-    lv_obj_t *boost_tile = lv_tileview_add_tile(tileview, 0, 0, LV_DIR_RIGHT);
-    lv_obj_t *temperature_tile = lv_tileview_add_tile(tileview, 1, 0, LV_DIR_LEFT);
+    lv_obj_t *rpm_tile = lv_tileview_add_tile(tileview, 0, 0, LV_DIR_RIGHT);
+    lv_obj_t *boost_tile = lv_tileview_add_tile(tileview, 1, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
+    lv_obj_t *temperature_tile = lv_tileview_add_tile(tileview, 2, 0, LV_DIR_LEFT);
+    create_rpm_page(rpm_tile);
     create_boost_page(boost_tile);
     create_temperature_page(temperature_tile);
+    lv_obj_set_tile_id(tileview, 1, 0, LV_ANIM_OFF);
 }
 
 void ui_Screen1_screen_destroy(void)
@@ -216,7 +395,13 @@ void ui_Screen1_screen_destroy(void)
     }
 
     ui_Screen1 = NULL;
+    ui_rpm_page = NULL;
+    ui_tach_background = NULL;
+    ui_tach_meter = NULL;
     ui_boost_meter = NULL;
+    ui_label_gear_value = NULL;
+    ui_tach_progress = NULL;
+    ui_label_boost_value = NULL;
     ui_boost_needle = NULL;
     ui_label_mixture_title = NULL;
     ui_label_mixture_value = NULL;
@@ -224,4 +409,8 @@ void ui_Screen1_screen_destroy(void)
     ui_label_target_value = NULL;
     ui_label_coolant_temp_value = NULL;
     ui_label_oil_temp_value = NULL;
+    ui_coolant_temp_meter = NULL;
+    ui_oil_temp_meter = NULL;
+    ui_coolant_temp_needle = NULL;
+    ui_oil_temp_needle = NULL;
 }

@@ -1,6 +1,6 @@
 # Audi-Style ESP32-S3 Gauge Cluster
 
-A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It combines the project's ESP32-S3 display setup with a minimal two-page interface for boost, lambda, oil pressure, and oil temperature.
+A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It combines the project's ESP32-S3 display setup with three pages for RPM/gear, boost/AFR/lambda, and coolant/oil temperature.
 
 | Platform | Display | Framework |
 |---|---|---|
@@ -20,13 +20,15 @@ A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It com
 ## Features
 
 - Black, white, and red Audi-inspired styling.
-- Horizontal touch swiping between two gauge pages.
+- Horizontal touch swiping between three gauge pages, with boost/AFR in the center.
 - Double-tap the boost page to switch its lower readout between gasoline-equivalent AFR and lambda.
 - Startup screen with the supplied Audi-rings image, followed by a fade to the gauges.
 - VW MLB CAN decoding for vehicle speed, charge pressure, and temperatures.
 - Measured and target lambda values queried from the engine ECU using Mode 22 diagnostics.
+- Engine speed and gear queried from Mode 22 for the left-hand tachometer/gear page.
+- Redline arc and flashing red screen background at **6000 RPM**.
 - Flashing warnings:
-  - Oil temperature below **30 °C** or above **110 °C**.
+  - Oil temperature above **130 °C**.
   - AFR above **13.0** (lambda above **0.884**) while boost is above **7 PSI**.
 - CAN-speed odometer accumulation saved to NVS.
 - Two UART transmit outputs with the existing 26-byte gauge packet format.
@@ -35,12 +37,17 @@ GPS and GPS-dependent lap timing are not included.
 
 ## Gauge pages
 
-| Page | Upper half | Lower half |
+| Position | Page | Display |
 |---|---|---|
-| **Boost / AFR** | Half-dial, red needle, PSI scale from **-15 to 30** | Large measured AFR or lambda, with its target below |
-| **Temperatures** | Coolant temperature in **°C** | Oil temperature in **°C** |
+| Left | **RPM / Gear** | Large centered gear number with an unnumbered **0–7000 RPM** progress arc; the background flashes solid red at or above **6000 RPM** |
+| Center (startup) | **Boost / AFR** | Half-dial, red needle, PSI scale from **-15 to 30**, plus measured AFR/lambda and target |
+| Right | **Temperatures** | Coolant dial (**70–120 °C**) and oil dial (**60–140 °C**) |
 
-Double-tap anywhere on the boost page to switch between AFR and lambda. AFR is calculated as `lambda x 14.7`, assuming gasoline stoichiometry; target AFR is converted the same way. The boost scale marks are **-15, -7, 0, 7, 15, 22, and 30 PSI**. Temperature values are numeric; they do not use arcs.
+For a display-only tachometer test, long-press the RPM/gear page to simulate a 1–2–3 pull. It holds in third gear until you long-press again; simulated values do not affect CAN data or UART output.
+
+Double-tap anywhere on the boost page to switch between AFR and lambda. AFR is calculated as `lambda x 14.7`, assuming gasoline stoichiometry; target AFR is converted the same way. The boost scale marks are **-15, -7, 0, 7, 15, 22, and 30 PSI**.
+
+The temperature gauges use the owner's CNCD 2.0 TFSI references: coolant is typically around **85–107 °C** and may be reduced toward **85 °C** under higher load; oil is typically **90–110 °C**, can reach **110–120 °C** during harder driving, is hot at **120–130 °C**, and is worth investigating above **130 °C**. These are operating guides, not ECU warning limits. The coolant dial uses blue from **70–75 °C** and red from **110 °C**; the oil dial uses blue below **80 °C** and red from **120 °C**, while its value flashes only above **130 °C**.
 
 ## Vehicle data
 
@@ -67,8 +74,10 @@ The supplied Mode 22 parameter set defines:
 |---|---:|---|
 | Measured lambda | `0x10C0` | unsigned 16-bit value / 1024 |
 | Target lambda | `0xF444` | unsigned 16-bit value / 32768 |
+| Engine speed | `0xF40C` | unsigned 16-bit value / 4 (RPM) |
+| Gear | `0x210F` | unsigned 16-bit value, expected range 0–6 |
 
-The firmware sends read-only UDS ReadDataByIdentifier requests (`0x22`) to engine ECU CAN ID `0x7E0` and expects replies from `0x7E8`. It queries the two DIDs alternately, approximately five times per second each when the ECU responds. These IDs are used by the VW_Flash logger associated with this parameter set; they have not been verified on the specific vehicle. The firmware currently accepts the expected single-frame response format and marks values unavailable when responses stop for more than one second. Missing replies and ECU negative responses are reported in the log.
+The firmware sends read-only UDS ReadDataByIdentifier requests (`0x22`) to engine ECU CAN ID `0x7E0` and expects replies from `0x7E8`. It cycles through the four DIDs; each can update up to approximately 2.5 times per second when the ECU responds. The CAN IDs come from the existing VW_Flash logger setup and have not been verified on the specific vehicle. The firmware accepts the expected single-frame response format and marks values unavailable when responses stop for more than one second. Missing replies and ECU negative responses are reported in the log.
 
 The existing boost warning is retained as a lambda threshold of **0.884** with boost above **7 PSI**, equivalent to AFR 13.0 assuming gasoline stoichiometry of 14.7:1. The screen can display either lambda directly or gasoline-equivalent AFR; the existing UART packet format has no target-lambda field.
 
@@ -131,6 +140,6 @@ The project uses a custom partition table with a 3 MB factory application partit
 
 - Charge pressure is treated as absolute pressure and converted to gauge PSI by subtracting a fixed **1 bar**. This is a nominal atmospheric reference, not a live barometric correction; verify the reading against the vehicle.
 - Lambda values require the engine ECU to support the listed Mode 22 identifiers and the configured diagnostic CAN addressing.
-- Oil pressure, fuel pressure, fuel level, RPM, and lap timing are not shown on the current pages.
+- Oil pressure, fuel pressure, fuel level, and lap timing are not shown on the current pages.
 - Odometer distance is accumulated and persisted in NVS but is not displayed on these pages.
 - The project has been build-verified, but CAN values, touch behavior, and sensor calibration should be checked on the actual vehicle and display hardware.
