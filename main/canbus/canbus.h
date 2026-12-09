@@ -63,7 +63,7 @@ void canbus_task(void *arg);
 
 void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length);
 
-/* Request a read-only scan; a request is queued if a scan is already active. */
+/* Request a read-only scan; repeat requests are ignored while one is active. */
 void canbus_request_dtc_scan(void);
 void canbus_get_dtc_snapshot(can_dtc_snapshot_t *snapshot);
 

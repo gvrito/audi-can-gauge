@@ -22,6 +22,7 @@ static const char *TAG = "lcd_model";
 
 static void configure_data_pin(gpio_mode_t mode)
 {
+    // The same LCD data pin changes direction while the panel sends its ID.
     const gpio_config_t config = {
         .intr_type = GPIO_INTR_DISABLE,
         .mode = mode,
@@ -46,6 +47,7 @@ static void initialize_lcd_id_pins(void)
 
 static void send_bitbang_byte(uint8_t value)
 {
+    // Send most-significant bit first while manually toggling the display clock.
     for (uint8_t bit = 0; bit < 8; bit++) {
         gpio_set_level(LCD_DATA0_PIN, (value & 0x80U) != 0);
         value <<= 1;
@@ -57,6 +59,7 @@ static void send_bitbang_byte(uint8_t value)
 static void send_read_register_command(uint8_t register_address)
 {
     // The panel's ID command uses its single data line as a slow SPI bus.
+    // 0x03 starts a read; the remaining bytes select the register and dummy cycle.
     send_bitbang_byte(0x03);
     send_bitbang_byte(0x00);
     send_bitbang_byte(register_address);
@@ -67,6 +70,7 @@ static uint8_t read_bitbang_byte(void)
 {
     uint8_t value = 0;
 
+    // Turn the data pin around to input for each bit, then restore output mode.
     for (uint8_t bit = 0; bit < 8; bit++) {
         gpio_set_level(LCD_CLOCK_PIN, 0);
         configure_data_pin(GPIO_MODE_INPUT);
@@ -84,6 +88,7 @@ uint8_t read_lcd_id(void)
 {
     initialize_lcd_id_pins();
 
+    // Reset the panel with the required 120 ms settling periods before reading 0xDA.
     gpio_set_level(LCD_RESET_PIN, 1);
     vTaskDelay(pdMS_TO_TICKS(120));
     gpio_set_level(LCD_RESET_PIN, 0);

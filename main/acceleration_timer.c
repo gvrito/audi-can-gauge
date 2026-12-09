@@ -6,10 +6,10 @@
 #include <stdio.h>
 
 typedef enum {
-    TIMER_WAITING_FOR_STOP,
-    TIMER_READY,
-    TIMER_RUNNING,
-    TIMER_COMPLETE
+    TIMER_WAITING_FOR_STOP, // Wait for a valid speed reading below 1 km/h.
+    TIMER_READY,             // Start as soon as the car reaches 1 km/h.
+    TIMER_RUNNING,           // Measure until the car reaches 100 km/h.
+    TIMER_COMPLETE           // Keep the result until the next run is armed.
 } acceleration_timer_state_t;
 
 static acceleration_timer_state_t timer_state = TIMER_WAITING_FOR_STOP;
@@ -20,9 +20,11 @@ static int64_t timer_elapsed_us;
 
 void acceleration_timer_update(bool speed_valid, float speed_kph)
 {
+    // esp_timer is monotonic, so elapsed time is unaffected by task delays.
     const int64_t now_us = esp_timer_get_time();
 
-    // A valid stop arms the timer. Losing speed while timing cancels that run.
+    // Do not start without a valid speed signal. If the signal disappears mid-run,
+    // discard that run and require a fresh stop before trying again.
     if (!speed_valid) {
         if (timer_state == TIMER_RUNNING) {
             timer_state = TIMER_WAITING_FOR_STOP;
@@ -87,6 +89,7 @@ void acceleration_timer_update(bool speed_valid, float speed_kph)
             snprintf(status_text, sizeof(status_text), "READY - ACCELERATE");
             break;
         case TIMER_RUNNING:
+            // Update the visible time on every application refresh.
             timer_elapsed_us = now_us - timer_start_us;
             snprintf(elapsed_text, sizeof(elapsed_text), "%.2f",
                      (double)timer_elapsed_us / 1000000.0);
@@ -101,6 +104,7 @@ void acceleration_timer_update(bool speed_valid, float speed_kph)
     }
 
     if (!speed_valid && timer_state != TIMER_COMPLETE) {
+        // Distinguish a missing CAN signal from a car that still needs to stop.
         snprintf(status_text, sizeof(status_text), "%s",
                  speed_signal_lost ? "SPEED SIGNAL LOST" : "WAITING FOR SPEED");
     }

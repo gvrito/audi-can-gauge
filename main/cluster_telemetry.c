@@ -20,6 +20,7 @@
 #define UART_BAUD_RATE 2000000
 
 // These fields occupy packet bytes 2 through 23; the final two bytes hold CRC.
+// The field order and scaling are part of the existing UART protocol.
 typedef struct __attribute__((packed)) {
     uint16_t oil_temp;
     uint16_t water_temp;
@@ -36,6 +37,7 @@ cluster_gauge_data_t g_gauge_data;
 
 static uint16_t calculate_crc16_ccitt(const uint8_t *data, uint16_t length)
 {
+    // CRC-16/CCITT-FALSE: initial value 0xFFFF and polynomial 0x1021.
     uint16_t crc = 0xFFFF;
 
     for (uint16_t index = 0; index < length; index++) {
@@ -51,6 +53,7 @@ static uint16_t calculate_crc16_ccitt(const uint8_t *data, uint16_t length)
 
 static void initialize_uart(uart_port_t port, int tx_pin)
 {
+    // The gauge output is transmit-only; no UART receive pin is required.
     const uart_config_t config = {
         .baud_rate = UART_BAUD_RATE,
         .data_bits = UART_DATA_8_BITS,
@@ -71,6 +74,7 @@ static void odometer_save_task(void *arg)
     (void)arg;
 
     while (true) {
+        // The odometer module writes to flash only after enough distance accrues.
         odometer_periodic_save();
         vTaskDelay(pdMS_TO_TICKS(3000));
     }
@@ -78,6 +82,8 @@ static void odometer_save_task(void *arg)
 
 static void copy_can_signals_to_gauge_data(void)
 {
+    // CAN owns raw vehicle data; this struct is the application-facing copy
+    // read by the UI and used to build the UART packet.
     g_gauge_data.water_temp_f = can_data.coolant_temp_f;
     g_gauge_data.oil_temp_f = can_data.oil_temp_f;
     g_gauge_data.speed_kph = can_data.speed_kph;
@@ -118,9 +124,12 @@ static void send_gauge_packet(uint8_t sequence)
     packet[0] = GAUGE_PACKET_START;
     packet[1] = sequence;
 
+    // The packed struct maps directly onto bytes 2-23 of the wire packet.
     gauge_payload_t *payload = (gauge_payload_t *)&packet[2];
+    // Temperature, pressure, fuel, AFR, and boost values use tenths of a unit.
     payload->oil_temp = (uint16_t)(g_gauge_data.oil_temp_f * 10.0f);
     payload->water_temp = (uint16_t)(g_gauge_data.water_temp_f * 10.0f);
+    // These sources are not implemented, so keep their packet fields at zero.
     payload->oil_pressure = 0;
     payload->fuel_pressure = (uint16_t)(g_gauge_data.fuel_pressure_psi * 10.0f);
     payload->fuel_level = (uint16_t)(g_gauge_data.fuel_level_pct * 10.0f);
@@ -131,6 +140,7 @@ static void send_gauge_packet(uint8_t sequence)
     payload->lap_time_ms = 0;
     payload->lap_delta_ms = 0;
 
+    // Protect the sequence and payload, but not the start byte or CRC itself.
     uint16_t crc = calculate_crc16_ccitt(&packet[1], GAUGE_PACKET_SIZE - 3);
     memcpy(&packet[GAUGE_PACKET_SIZE - 2], &crc, sizeof(crc));
 
@@ -158,6 +168,7 @@ static void gauge_data_task(void *arg)
 
         copy_can_signals_to_gauge_data();
 
+        // Wake about every 10 ms and send the unchanged packet about 50 times/sec.
         if (now_ms - last_packet_ms >= 20) {
             last_packet_ms = now_ms;
             send_gauge_packet(sequence++);
@@ -172,6 +183,7 @@ void cluster_telemetry_start(void)
     initialize_uart(UART_PRIMARY_PORT, UART_TX_PIN);
     initialize_uart(UART_SECONDARY_PORT, UART_SECONDARY_TX_PIN);
 
+    // Start the receiver first so the two application tasks can use its data.
     canbus_init();
     xTaskCreatePinnedToCore(canbus_task, "can_rx", 4096, NULL, 10, NULL, 0);
     xTaskCreatePinnedToCore(gauge_data_task, "gauge_data", 4096, NULL, 10, NULL, 1);

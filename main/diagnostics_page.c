@@ -18,6 +18,8 @@ static void append_text(size_t *used, const char *text)
         return;
     }
 
+    // Append only into the remaining space so a large ECU response cannot
+    // write past the fixed display buffer.
     int written = snprintf(diagnostics_text + *used,
                            sizeof(diagnostics_text) - *used, "%s", text);
     if (written > 0) {
@@ -37,6 +39,8 @@ static void format_dtc_code(uint32_t code, uint8_t code_width, uint8_t status,
     }
 
     static const char prefixes[] = {'P', 'C', 'B', 'U'};
+    // In a two-byte OBD code, the top bits choose P/C/B/U and the next
+    // two bits form its first digit; the remaining bits are hexadecimal.
     uint8_t first = (uint8_t)(code >> 8);
     uint8_t second = (uint8_t)code;
     snprintf(text, text_size, "%c%u%X%X%X\n",
@@ -61,6 +65,7 @@ static void format_diagnostics(const can_dtc_snapshot_t *snapshot)
     append_text(&used, snapshot->scanning ? "SCANNING ECU...\n\n"
                                           : "ENGINE ECU - READ ONLY\n\n");
 
+    // The headings use the same order as the scanner's four result categories.
     for (size_t category_index = 0;
          category_index < CAN_DTC_CATEGORY_COUNT;
          category_index++) {
@@ -124,6 +129,7 @@ void diagnostics_page_bind_events(void)
 void diagnostics_page_update(void)
 {
     if (!ui_is_diagnostics_page_active()) {
+        // Leaving and reopening the page should trigger a new scan.
         page_was_active = false;
         return;
     }
@@ -136,6 +142,7 @@ void diagnostics_page_update(void)
 
     canbus_get_dtc_snapshot(&latest_snapshot);
     if (latest_snapshot.generation != displayed_generation) {
+        // Reformat only when CAN has published a changed scan result.
         displayed_generation = latest_snapshot.generation;
         format_diagnostics(&latest_snapshot);
     }

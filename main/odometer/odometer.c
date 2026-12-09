@@ -11,6 +11,7 @@
 static const char *TAG = "ODOMETER";
 
 typedef struct {
+    // Each NVS slot stores distance, a sequence number, and a CRC for recovery.
     uint64_t meters;
     uint32_t version;
     uint32_t crc;
@@ -63,6 +64,8 @@ void odometer_init(void)
     if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
         err == ESP_ERR_NVS_NEW_VERSION_FOUND)
     {
+        // NVS cannot be used until it is erased and initialized again.
+        // This is a whole-partition reset, not just an odometer reset.
         ESP_ERROR_CHECK(nvs_flash_erase());
         ESP_ERROR_CHECK(nvs_flash_init());
     }
@@ -75,6 +78,7 @@ void odometer_init(void)
     bool valid_b = read_valid_record(ODOMETER_SLOT_B_KEY, &record_b);
 
     if (valid_a && valid_b) {
+        // Pick the newest complete copy; the next save will replace the older one.
         if (record_a.version >= record_b.version) {
             total_meters = record_a.meters;
             current_version = record_a.version;
@@ -121,6 +125,7 @@ static void save_record(void)
     record.version = ++current_version;
     record.crc = calculate_record_crc(&record);
 
+    // Alternate slots so an interrupted write leaves the other copy intact.
     const char *key = use_slot_a ? ODOMETER_SLOT_A_KEY : ODOMETER_SLOT_B_KEY;
 
     ESP_ERROR_CHECK(nvs_set_blob(odo_handle, key, &record, sizeof(record)));
@@ -135,6 +140,7 @@ static void save_record(void)
 
 void odometer_periodic_save(void)
 {
+    // Avoid writing flash for every CAN speed update.
     if ((total_meters - last_saved_meters) >= ODOMETER_SAVE_INTERVAL_METERS) {
         save_record();
     }
@@ -152,5 +158,6 @@ uint64_t odometer_get_meters(void)
 
 double odometer_get_miles(void)
 {
+    // One international mile is exactly 1609.344 meters.
     return (double)total_meters / 1609.344;
 }

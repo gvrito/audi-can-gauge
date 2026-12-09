@@ -61,6 +61,7 @@ static SemaphoreHandle_t lvgl_mutex;
 static lv_disp_draw_buf_t display_draw_buffer;
 static lv_disp_drv_t display_driver;
 
+// Each panel controller needs its own power-on and display-on command sequence.
 static const sh8601_lcd_init_cmd_t sh8601_init_commands[] = {
     {0x11, (uint8_t[]){0x00}, 0, 120},
     {0x44, (uint8_t[]){0x01, 0xD1}, 2, 0},
@@ -88,6 +89,7 @@ static bool notify_flush_complete(esp_lcd_panel_io_handle_t panel_io,
     (void)panel_io;
     (void)event_data;
 
+    // Tell LVGL that the asynchronous SPI transfer has finished using this buffer.
     lv_disp_drv_t *driver = user_context;
     lv_disp_flush_ready(driver);
     return false;
@@ -97,6 +99,7 @@ static void display_flush(lv_disp_drv_t *driver, const lv_area_t *area,
                           lv_color_t *color_map)
 {
     esp_lcd_panel_handle_t panel = driver->user_data;
+    // The CO5300 glass starts its visible area six columns after the SH8601 origin.
     const int horizontal_offset = lcd_controller_id == LCD_CONTROLLER_SH8601 ? 0 : 0x06;
     const int x_start = area->x1 + horizontal_offset;
     const int x_end = area->x2 + horizontal_offset;
@@ -125,6 +128,7 @@ static void round_display_area(lv_disp_drv_t *driver, lv_area_t *area)
 {
     (void)driver;
 
+    // QSPI writes are aligned to two-pixel boundaries; expand the area outward.
     uint16_t x_start = area->x1;
     uint16_t x_end = area->x2;
     uint16_t y_start = area->y1;
@@ -144,6 +148,7 @@ static void read_touch_input(lv_indev_drv_t *driver, lv_indev_data_t *data)
     uint16_t y = 0;
     bool pressed = false;
 
+    // A disconnected controller should not flood the log on every LVGL poll.
     esp_err_t err = touch_bsp_read(&x, &y, &pressed);
     if (err != ESP_OK) {
         if (!error_already_logged) {
@@ -174,6 +179,7 @@ static bool lock_lvgl(int timeout_ms)
 {
     assert(lvgl_mutex != NULL);
 
+    // Once the LVGL task is running, this mutex prevents simultaneous LVGL calls.
     TickType_t timeout_ticks = timeout_ms == -1
                                    ? portMAX_DELAY
                                    : pdMS_TO_TICKS(timeout_ms);
@@ -191,6 +197,7 @@ static void lvgl_task(void *arg)
     (void)arg;
     ESP_LOGI(TAG, "Starting LVGL task");
 
+    // Let LVGL choose the next wake-up, then keep the sleep within safe bounds.
     uint32_t delay_ms = LVGL_TASK_MAX_DELAY_MS;
     while (true) {
         if (lock_lvgl(-1)) {
@@ -219,6 +226,7 @@ static esp_lcd_panel_handle_t initialize_lcd_panel(void)
     ESP_ERROR_CHECK(gpio_set_level(LCD_BACKLIGHT_GPIO, LCD_BACKLIGHT_OFF_LEVEL));
 #endif
 
+    // Bring up the bus first, then attach the panel IO and panel driver.
     ESP_LOGI(TAG, "Initializing QSPI bus");
     const spi_bus_config_t bus_config = SH8601_PANEL_BUS_QSPI_CONFIG(
         LCD_CLOCK_GPIO, LCD_DATA0_GPIO, LCD_DATA1_GPIO, LCD_DATA2_GPIO,
@@ -231,6 +239,7 @@ static esp_lcd_panel_handle_t initialize_lcd_panel(void)
         SH8601_PANEL_IO_QSPI_CONFIG(LCD_CHIP_SELECT_GPIO,
                                     notify_flush_complete, &display_driver);
     esp_lcd_panel_io_spi_config_t io_config = io_config_template;
+    // The draw buffers live in PSRAM, so allow the LCD driver to DMA from them.
     io_config.flags.psram_dma_direct = true;
 
     sh8601_vendor_config_t vendor_config = {
@@ -246,6 +255,7 @@ static esp_lcd_panel_handle_t initialize_lcd_panel(void)
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(
         (esp_lcd_spi_bus_handle_t)LCD_SPI_HOST, &io_config, &panel_io));
 
+    // Unknown IDs use the existing CO5300 initialization as the fallback.
     bool is_sh8601 = lcd_controller_id == LCD_CONTROLLER_SH8601;
     vendor_config.init_cmds = is_sh8601 ? sh8601_init_commands : co5300_init_commands;
     vendor_config.init_cmds_size = is_sh8601
@@ -272,6 +282,7 @@ static lv_disp_t *register_lvgl_display(esp_lcd_panel_handle_t panel)
 
     // Two full-screen PSRAM buffers let LVGL prepare the next frame while
     // the display transfers the current one.
+    // Allocate both complete frames in DMA-capable PSRAM for smooth page changes.
     size_t buffer_pixels = LCD_WIDTH * LCD_DRAW_BUFFER_HEIGHT;
     lv_color_t *buffer_1 = heap_caps_malloc(
         buffer_pixels * sizeof(lv_color_t),
@@ -299,6 +310,7 @@ static lv_disp_t *register_lvgl_display(esp_lcd_panel_handle_t panel)
 
 static void register_touch_input(lv_disp_t *display)
 {
+    // LVGL will call this callback to translate FT3168 touches into pointer input.
     static lv_indev_drv_t input_driver;
     lv_indev_drv_init(&input_driver);
     input_driver.type = LV_INDEV_TYPE_POINTER;
@@ -309,6 +321,7 @@ static void register_touch_input(lv_disp_t *display)
 
 static void start_lvgl_tick_timer(void)
 {
+    // LVGL uses this periodic tick for animations, timers, and input processing.
     const esp_timer_create_args_t timer_config = {
         .callback = increment_lvgl_tick,
         .name = "lvgl_tick",
@@ -320,6 +333,8 @@ static void start_lvgl_tick_timer(void)
 
 void app_main(void)
 {
+    // Initialize hardware before starting LVGL, then show the boot screen while
+    // the LVGL task runs; the gauge application is created after that short pause.
     lcd_controller_id = read_lcd_id();
     esp_lcd_panel_handle_t panel = initialize_lcd_panel();
     ESP_ERROR_CHECK(touch_bsp_init());

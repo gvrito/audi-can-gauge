@@ -25,6 +25,7 @@
 #define RPM_LIMIT_KEY "rev_limit"
 
 static const char *TAG = "cluster_app";
+// rpm_rev_limit is active; selected_rpm_limit is the value being edited.
 static uint16_t rpm_rev_limit = UI_TACH_REDLINE_RPM;
 static uint16_t selected_rpm_limit = UI_TACH_REDLINE_RPM;
 static bool rev_limit_adjusting;
@@ -52,6 +53,7 @@ static void load_rpm_limit(void)
         return;
     }
 
+    // A missing or invalid saved value leaves the compiled default in place.
     uint16_t stored_limit;
     err = nvs_get_u16(handle, RPM_LIMIT_KEY, &stored_limit);
     nvs_close(handle);
@@ -82,6 +84,7 @@ static esp_err_t save_rpm_limit(uint16_t rpm)
         return err;
     }
 
+    // NVS changes become persistent only after nvs_commit succeeds.
     err = nvs_set_u16(handle, RPM_LIMIT_KEY, rpm);
     if (err == ESP_OK) {
         err = nvs_commit(handle);
@@ -122,6 +125,7 @@ static void adjust_rpm_limit_event(lv_event_t *event)
         return;
     }
 
+    // The two UI buttons change the setting in fixed 100-RPM steps.
     lv_obj_t *button = lv_event_get_target(event);
     if (button == ui_rev_limit_minus_button && selected_rpm_limit > RPM_LIMIT_MIN) {
         selected_rpm_limit -= RPM_LIMIT_STEP;
@@ -152,6 +156,7 @@ static void temperature_peak_long_press_event(lv_event_t *event)
 
 static void update_value_label(lv_obj_t *label, const char *value)
 {
+    // Avoid invalidating and redrawing a label when its text has not changed.
     if (strcmp(lv_label_get_text(label), value) != 0) {
         lv_label_set_text(label, value);
     }
@@ -159,6 +164,7 @@ static void update_value_label(lv_obj_t *label, const char *value)
 
 static void update_alert_color(lv_obj_t *label, bool flash_red, bool *is_red)
 {
+    // LVGL style changes are needed only when the warning changes state.
     if (flash_red == *is_red) {
         return;
     }
@@ -173,6 +179,7 @@ static void gauge_timer(lv_timer_t *timer)
 {
     (void)timer;
 
+    // This LVGL timer runs every 20 ms and turns the latest telemetry into UI.
     static bool oil_temp_is_red;
     static bool lambda_is_red;
     static int32_t last_boost_psi = INT32_MIN;
@@ -198,6 +205,7 @@ static void gauge_timer(lv_timer_t *timer)
         }
     }
     boost_psi = boost_display_valid ? (int)lroundf(boost_display_psi) : 0;
+    // The needle must stay inside the boost meter's configured -15 to 30 PSI range.
     if (boost_psi < -15) boost_psi = -15;
     if (boost_psi > 30) boost_psi = 30;
     if (boost_psi != last_boost_psi) {
@@ -217,6 +225,7 @@ static void gauge_timer(lv_timer_t *timer)
     bool displayed_gear_valid = g_gauge_data.gear_valid;
 
     int32_t engine_rpm = displayed_rpm;
+    // Keep the arc within the UI's configured 0-7000 RPM scale.
     if (engine_rpm > UI_TACH_MAX_RPM) engine_rpm = UI_TACH_MAX_RPM;
     if (engine_rpm != last_engine_rpm) {
         lv_meter_set_indicator_end_value(ui_tach_meter, ui_tach_progress, engine_rpm);
@@ -224,6 +233,7 @@ static void gauge_timer(lv_timer_t *timer)
     }
 
     bool lambda_mode = ui_is_lambda_mode();
+    // The UI can show lambda directly or convert it to gasoline AFR (14.7:1).
     if (g_gauge_data.lambda_valid) {
         if (lambda_mode) {
             snprintf(value, sizeof(value), "%.3f", g_gauge_data.lambda);
@@ -254,10 +264,12 @@ static void gauge_timer(lv_timer_t *timer)
     }
     update_value_label(ui_label_target_value, value);
 
+    // CAN temperature values are stored in Fahrenheit for the UART packet.
     float coolant_temp_c = (g_gauge_data.water_temp_f - 32.0f) * (5.0f / 9.0f);
     float oil_temp_c = (g_gauge_data.oil_temp_f - 32.0f) * (5.0f / 9.0f);
     if (g_gauge_data.temperatures_valid) {
         if (!temperature_peaks_valid) {
+            // The first valid sample is the starting peak for this session.
             session_peak_coolant_c = coolant_temp_c;
             session_peak_oil_c = oil_temp_c;
             temperature_peaks_valid = true;
@@ -310,6 +322,8 @@ static void gauge_timer(lv_timer_t *timer)
     }
     update_value_label(ui_label_gear_value, value);
 
+    // Use LVGL's tick counter for blink timing instead of delaying this timer.
+    // Temperature/mixture alerts blink more slowly than the redline background.
     bool flash_on = (lv_tick_get() / 500U) % 2U == 0;
     bool tach_flash_on = (lv_tick_get() / TACH_FLASH_HALF_PERIOD_MS) % 2U == 0;
     static bool tach_background_is_red;
@@ -326,6 +340,7 @@ static void gauge_timer(lv_timer_t *timer)
     update_alert_color(ui_label_oil_temp_value,
                        g_gauge_data.temperatures_valid && oil_temp_c > 130.0f && flash_on,
                        &oil_temp_is_red);
+    // AFR 13:1 is lambda 13/14.7; show the mixture warning only under boost.
     bool lean_under_boost = g_gauge_data.lambda_valid && g_gauge_data.boost_psi > 7.0f &&
                             g_gauge_data.lambda > (13.0f / 14.7f);
     update_alert_color(ui_label_mixture_value, lean_under_boost && flash_on, &lambda_is_red);
@@ -336,6 +351,7 @@ static void gauge_timer(lv_timer_t *timer)
 
 void cluster_app_start(void)
 {
+    // Load persistent settings before building the UI, then attach its controls.
     odometer_init();
     load_rpm_limit();
     ui_init();
@@ -357,5 +373,6 @@ void cluster_app_start(void)
     diagnostics_page_bind_events();
     lv_timer_create(gauge_timer, GAUGE_UI_UPDATE_PERIOD_MS, NULL);
 
+    // Start CAN/UART work only after the UI and odometer are ready.
     cluster_telemetry_start();
 }
