@@ -8,6 +8,7 @@
 #define CAN_DTC_CATEGORY_COUNT 4
 #define CAN_DTC_MAX_CODES 64
 
+/* Result of one read-only fault-code service request. */
 typedef enum {
     CAN_DTC_NOT_SCANNED,
     CAN_DTC_SCANNING,
@@ -26,12 +27,14 @@ typedef struct {
     uint8_t code_width;
 } can_dtc_category_t;
 
+/* A consistent copy of all DTC categories for the display to render. */
 typedef struct {
     bool scanning;
     uint32_t generation;
     can_dtc_category_t categories[CAN_DTC_CATEGORY_COUNT];
 } can_dtc_snapshot_t;
 
+/* Latest CAN and ECU values consumed by the gauge application. */
 typedef struct {
     float speed_kph;
     bool speed_valid;
@@ -52,9 +55,15 @@ typedef struct {
 
 extern volatile can_dash_data_t can_data;
 
+/* Installs TWAI at the detected bitrate and starts receiving CAN frames. */
 void canbus_init(void);
+
+/* Main CAN task: decodes vehicle signals and polls ECU data and fault codes. */
 void canbus_task(void *arg);
+
 void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length);
+
+/* Request a read-only scan; a request is queued if a scan is already active. */
 void canbus_request_dtc_scan(void);
 void canbus_get_dtc_snapshot(can_dtc_snapshot_t *snapshot);
 

@@ -1,77 +1,89 @@
-#include <stdio.h>
 #include "touch_bsp.h"
+
 #include "driver/i2c.h"
-#define TOUCH_HOST  I2C_NUM_0
-#define EXAMPLE_PIN_NUM_TOUCH_SCL         (GPIO_NUM_48)
-#define EXAMPLE_PIN_NUM_TOUCH_SDA         (GPIO_NUM_47)
-#define EXAMPLE_PIN_NUM_TOUCH_RST         (-1)
-#define EXAMPLE_PIN_NUM_TOUCH_INT         (-1)
-#define EXAMPLE_LCD_H_RES  466
-#define EXAMPLE_LCD_V_RES  466
-#define I2C_ADDR_FT3168 0x38
-uint8_t I2C_writr_buff(uint8_t addr,uint8_t reg,uint8_t *buf,uint8_t len);
-uint8_t I2C_read_buff(uint8_t addr,uint8_t reg,uint8_t *buf,uint8_t len);
-uint8_t I2C_read_buff(uint8_t addr,uint8_t reg,uint8_t *buf,uint8_t len);
 
-void Touch_Init(void)
-{
-  const i2c_config_t i2c_conf = 
-  {
-    .mode = I2C_MODE_MASTER,
-    .sda_io_num = EXAMPLE_PIN_NUM_TOUCH_SDA,
-    .sda_pullup_en = GPIO_PULLUP_ENABLE,
-    .scl_io_num = EXAMPLE_PIN_NUM_TOUCH_SCL,
-    .scl_pullup_en = GPIO_PULLUP_ENABLE,
-    .master.clk_speed = 600 * 1000,
-  };
-  ESP_ERROR_CHECK(i2c_param_config(TOUCH_HOST, &i2c_conf));
-  ESP_ERROR_CHECK(i2c_driver_install(TOUCH_HOST, i2c_conf.mode, 0, 0, 0));
+#include <stddef.h>
 
-  uint8_t data = 0x00;
-  I2C_writr_buff(I2C_ADDR_FT3168,0x00,&data,1); //Switch to normal mode
+#define TOUCH_I2C_PORT I2C_NUM_0
+#define TOUCH_SCL_PIN GPIO_NUM_48
+#define TOUCH_SDA_PIN GPIO_NUM_47
+#define TOUCH_DISPLAY_WIDTH 466
+#define TOUCH_DISPLAY_HEIGHT 466
+#define TOUCH_I2C_ADDRESS 0x38
+#define TOUCH_I2C_TIMEOUT_TICKS 1000
 
-}
-uint8_t getTouch(uint16_t *x,uint16_t *y)
+static esp_err_t write_register(uint8_t reg, uint8_t value)
 {
-  uint8_t data = 0;
-  uint8_t buf[4];
-  I2C_read_buff(I2C_ADDR_FT3168,0x02,&data,1);
-  if(data)
-  {
-    I2C_read_buff(I2C_ADDR_FT3168,0x03,buf,4);
-    *x = (((uint16_t)buf[0] & 0x0f)<<8) | (uint16_t)buf[1];
-    *y = (((uint16_t)buf[2] & 0x0f)<<8) | (uint16_t)buf[3];
-    if(*x > EXAMPLE_LCD_H_RES)
-    *x = EXAMPLE_LCD_H_RES;
-    if(*y > EXAMPLE_LCD_V_RES)
-    *y = EXAMPLE_LCD_V_RES;
-    return 1;
-  }
-  return 0;
+    const uint8_t command[] = {reg, value};
+    return i2c_master_write_to_device(TOUCH_I2C_PORT, TOUCH_I2C_ADDRESS,
+                                      command, sizeof(command),
+                                      TOUCH_I2C_TIMEOUT_TICKS);
 }
-uint8_t I2C_writr_buff(uint8_t addr,uint8_t reg,uint8_t *buf,uint8_t len)
+
+static esp_err_t read_registers(uint8_t reg, uint8_t *data, size_t length)
 {
-  uint8_t ret;
-  uint8_t *pbuf = (uint8_t*)malloc(len+1);
-  pbuf[0] = reg;
-  for(uint8_t i = 0; i<len; i++)
-  {
-    pbuf[i+1] = buf[i];
-  }
-  ret = i2c_master_write_to_device(TOUCH_HOST,addr,pbuf,len+1,1000);
-  free(pbuf);
-  pbuf = NULL;
-  return ret;
+    return i2c_master_write_read_device(TOUCH_I2C_PORT, TOUCH_I2C_ADDRESS,
+                                        &reg, 1, data, length,
+                                        TOUCH_I2C_TIMEOUT_TICKS);
 }
-uint8_t I2C_read_buff(uint8_t addr,uint8_t reg,uint8_t *buf,uint8_t len)
+
+esp_err_t touch_bsp_init(void)
 {
-  uint8_t ret;
-  ret = i2c_master_write_read_device(TOUCH_HOST,addr,&reg,1,buf,len,1000);
-  return ret;
+    const i2c_config_t config = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = TOUCH_SDA_PIN,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_io_num = TOUCH_SCL_PIN,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = 600 * 1000,
+    };
+
+    esp_err_t err = i2c_param_config(TOUCH_I2C_PORT, &config);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = i2c_driver_install(TOUCH_I2C_PORT, config.mode, 0, 0, 0);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    // Register 0x00 selects the controller's normal operating mode.
+    return write_register(0x00, 0x00);
 }
-uint8_t I2C_master_write_read_device(uint8_t addr,uint8_t *writeBuf,uint8_t writeLen,uint8_t *readBuf,uint8_t readLen)
+
+esp_err_t touch_bsp_read(uint16_t *x, uint16_t *y, bool *pressed)
 {
-  uint8_t ret;
-  ret = i2c_master_write_read_device(TOUCH_HOST,addr,writeBuf,writeLen,readBuf,readLen,1000);
-  return ret;
+    if (x == NULL || y == NULL || pressed == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *pressed = false;
+    uint8_t touch_count = 0;
+    esp_err_t err = read_registers(0x02, &touch_count, sizeof(touch_count));
+    if (err != ESP_OK) {
+        return err;
+    }
+    if (touch_count == 0) {
+        return ESP_OK;
+    }
+
+    uint8_t coordinates[4];
+    err = read_registers(0x03, coordinates, sizeof(coordinates));
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    *x = ((uint16_t)(coordinates[0] & 0x0FU) << 8) | coordinates[1];
+    *y = ((uint16_t)(coordinates[2] & 0x0FU) << 8) | coordinates[3];
+
+    if (*x >= TOUCH_DISPLAY_WIDTH) {
+        *x = TOUCH_DISPLAY_WIDTH - 1;
+    }
+    if (*y >= TOUCH_DISPLAY_HEIGHT) {
+        *y = TOUCH_DISPLAY_HEIGHT - 1;
+    }
+
+    *pressed = true;
+    return ESP_OK;
 }

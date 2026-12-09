@@ -1,321 +1,352 @@
-
-#include <stdio.h>
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+
 #include "driver/gpio.h"
-#include "driver/i2c.h"
 #include "driver/spi_master.h"
-#include "esp_timer.h"
-#include "esp_lcd_panel_io.h"
-#include "esp_lcd_panel_vendor.h"
-#include "esp_lcd_panel_ops.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "lvgl.h"
-#include "lv_demos.h"
 #include "esp_lcd_sh8601.h"
-#include "touch_bsp.h"
-#include "read_lcd_id_bsp.h"
-#include "cluster_app.h"
 #include "boot/boot_screen.h"
-static const char *TAG = "example";
-static SemaphoreHandle_t lvgl_mux = NULL;
+#include "cluster_app.h"
+#include "read_lcd_id_bsp.h"
+#include "touch_bsp.h"
 
-#define LCD_HOST    SPI2_HOST
+#define LCD_SPI_HOST SPI2_HOST
+#define LCD_ROTATE_90
+#define LCD_CONTROLLER_SH8601 0x86
+#define LCD_CONTROLLER_CO5300 0xFF
 
-#define EXAMPLE_Rotate_90
-#define SH8601_ID 0x86
-#define CO5300_ID 0xff
-static uint8_t READ_LCD_ID = 0x00; 
+#define LCD_BACKLIGHT_ON_LEVEL 1
+#define LCD_BACKLIGHT_OFF_LEVEL (!LCD_BACKLIGHT_ON_LEVEL)
+#define LCD_BACKLIGHT_GPIO (-1)
 
+#define LCD_CHIP_SELECT_GPIO GPIO_NUM_9
+#define LCD_CLOCK_GPIO GPIO_NUM_10
+#define LCD_DATA0_GPIO GPIO_NUM_11
+#define LCD_DATA1_GPIO GPIO_NUM_12
+#define LCD_DATA2_GPIO GPIO_NUM_13
+#define LCD_DATA3_GPIO GPIO_NUM_14
+#define LCD_RESET_GPIO GPIO_NUM_21
+
+#define LCD_WIDTH 466
+#define LCD_HEIGHT 466
+#define LCD_DRAW_BUFFER_HEIGHT LCD_HEIGHT
+#define LVGL_TICK_PERIOD_MS 2
+#define LVGL_TASK_MAX_DELAY_MS 500
+#define LVGL_TASK_MIN_DELAY_MS 1
+#define LVGL_TASK_STACK_SIZE (4 * 1024)
+#define LVGL_TASK_PRIORITY 2
 
 #if CONFIG_LV_COLOR_DEPTH == 32
-#define LCD_BIT_PER_PIXEL       (24)
+#define LCD_BITS_PER_PIXEL 24
 #elif CONFIG_LV_COLOR_DEPTH == 16
-#define LCD_BIT_PER_PIXEL       (16)
+#define LCD_BITS_PER_PIXEL 16
 #endif
 
-#define EXAMPLE_LCD_BK_LIGHT_ON_LEVEL  1
-#define EXAMPLE_LCD_BK_LIGHT_OFF_LEVEL !EXAMPLE_LCD_BK_LIGHT_ON_LEVEL
-#define EXAMPLE_PIN_NUM_LCD_CS            (GPIO_NUM_9)
-#define EXAMPLE_PIN_NUM_LCD_PCLK          (GPIO_NUM_10) 
-#define EXAMPLE_PIN_NUM_LCD_DATA0         (GPIO_NUM_11)
-#define EXAMPLE_PIN_NUM_LCD_DATA1         (GPIO_NUM_12)
-#define EXAMPLE_PIN_NUM_LCD_DATA2         (GPIO_NUM_13)
-#define EXAMPLE_PIN_NUM_LCD_DATA3         (GPIO_NUM_14)
-#define EXAMPLE_PIN_NUM_LCD_RST           (GPIO_NUM_21)
-#define EXAMPLE_PIN_NUM_BK_LIGHT          (-1)
+static const char *TAG = "display";
+static uint8_t lcd_controller_id;
+static SemaphoreHandle_t lvgl_mutex;
+static lv_disp_draw_buf_t display_draw_buffer;
+static lv_disp_drv_t display_driver;
 
-// The pixel number in horizontal and vertical
-#define EXAMPLE_LCD_H_RES              466
-#define EXAMPLE_LCD_V_RES              466
-
-
-#define EXAMPLE_LVGL_BUF_HEIGHT        EXAMPLE_LCD_V_RES
-#define EXAMPLE_LVGL_TICK_PERIOD_MS    2
-#define EXAMPLE_LVGL_TASK_MAX_DELAY_MS 500
-#define EXAMPLE_LVGL_TASK_MIN_DELAY_MS 1
-#define EXAMPLE_LVGL_TASK_STACK_SIZE   (4 * 1024)
-#define EXAMPLE_LVGL_TASK_PRIORITY     2
-
-static const sh8601_lcd_init_cmd_t sh8601_lcd_init_cmds[] = 
-{
-    {0x11, (uint8_t []){0x00}, 0, 120},
-    {0x44, (uint8_t []){0x01, 0xD1}, 2, 0},
-    {0x35, (uint8_t []){0x00}, 1, 0},
-    {0x53, (uint8_t []){0x20}, 1, 10},
-    {0x51, (uint8_t []){0x00}, 1, 10},
-    {0x29, (uint8_t []){0x00}, 0, 10},
-    {0x51, (uint8_t []){0xFF}, 1, 0},
-    //{0x36, (uint8_t []){0x80}, 1, 0},
-};
-static const sh8601_lcd_init_cmd_t co5300_lcd_init_cmds[] = 
-{
-    {0x11, (uint8_t []){0x00}, 0, 80},   
-    {0xC4, (uint8_t []){0x80}, 1, 0},
-    //{0x44, (uint8_t []){0x01, 0xD1}, 2, 0},
-    //{0x35, (uint8_t []){0x00}, 1, 0},//TE ON
-    {0x53, (uint8_t []){0x20}, 1, 1},
-    {0x63, (uint8_t []){0xFF}, 1, 1},
-    {0x51, (uint8_t []){0x00}, 1, 1},
-    {0x29, (uint8_t []){0x00}, 0, 10},
-    {0x51, (uint8_t []){0xFF}, 1, 0},
-    //{0x36, (uint8_t []){0x60}, 1, 0},
+static const sh8601_lcd_init_cmd_t sh8601_init_commands[] = {
+    {0x11, (uint8_t[]){0x00}, 0, 120},
+    {0x44, (uint8_t[]){0x01, 0xD1}, 2, 0},
+    {0x35, (uint8_t[]){0x00}, 1, 0},
+    {0x53, (uint8_t[]){0x20}, 1, 10},
+    {0x51, (uint8_t[]){0x00}, 1, 10},
+    {0x29, (uint8_t[]){0x00}, 0, 10},
+    {0x51, (uint8_t[]){0xFF}, 1, 0},
 };
 
-static bool example_notify_lvgl_flush_ready(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
+static const sh8601_lcd_init_cmd_t co5300_init_commands[] = {
+    {0x11, (uint8_t[]){0x00}, 0, 80},
+    {0xC4, (uint8_t[]){0x80}, 1, 0},
+    {0x53, (uint8_t[]){0x20}, 1, 1},
+    {0x63, (uint8_t[]){0xFF}, 1, 1},
+    {0x51, (uint8_t[]){0x00}, 1, 1},
+    {0x29, (uint8_t[]){0x00}, 0, 10},
+    {0x51, (uint8_t[]){0xFF}, 1, 0},
+};
+
+static bool notify_flush_complete(esp_lcd_panel_io_handle_t panel_io,
+                                  esp_lcd_panel_io_event_data_t *event_data,
+                                  void *user_context)
 {
-    lv_disp_drv_t *disp_driver = (lv_disp_drv_t *)user_ctx;
-    lv_disp_flush_ready(disp_driver);
+    (void)panel_io;
+    (void)event_data;
+
+    lv_disp_drv_t *driver = user_context;
+    lv_disp_flush_ready(driver);
     return false;
 }
 
-static void example_lvgl_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t *color_map)
+static void display_flush(lv_disp_drv_t *driver, const lv_area_t *area,
+                          lv_color_t *color_map)
 {
-    esp_lcd_panel_handle_t panel_handle = (esp_lcd_panel_handle_t) drv->user_data;
-    const int offsetx1 = (READ_LCD_ID == SH8601_ID) ? area->x1 : area->x1 + 0x06;
-    const int offsetx2 = (READ_LCD_ID == SH8601_ID) ? area->x2 : area->x2 + 0x06;
-    const int offsety1 = area->y1;
-    const int offsety2 = area->y2;
-#if LCD_BIT_PER_PIXEL == 24
-    uint8_t *to = (uint8_t *)color_map;
-    uint8_t temp = 0;
-    uint16_t pixel_num = (offsetx2 - offsetx1 + 1) * (offsety2 - offsety1 + 1);
+    esp_lcd_panel_handle_t panel = driver->user_data;
+    const int horizontal_offset = lcd_controller_id == LCD_CONTROLLER_SH8601 ? 0 : 0x06;
+    const int x_start = area->x1 + horizontal_offset;
+    const int x_end = area->x2 + horizontal_offset;
 
-    // Special dealing for first pixel
-    temp = color_map[0].ch.blue;
-    *to++ = color_map[0].ch.red;
-    *to++ = color_map[0].ch.green;
-    *to++ = temp;
-    // Normal dealing for other pixels
-    for (int i = 1; i < pixel_num; i++) {
-        *to++ = color_map[i].ch.red;
-        *to++ = color_map[i].ch.green;
-        *to++ = color_map[i].ch.blue;
+#if LCD_BITS_PER_PIXEL == 24
+    // LVGL stores 32-bit colors; the panel accepts packed RGB bytes.
+    uint8_t *destination = (uint8_t *)color_map;
+    uint8_t first_blue = color_map[0].ch.blue;
+    *destination++ = color_map[0].ch.red;
+    *destination++ = color_map[0].ch.green;
+    *destination++ = first_blue;
+
+    uint16_t pixel_count = (x_end - x_start + 1) * (area->y2 - area->y1 + 1);
+    for (uint16_t pixel = 1; pixel < pixel_count; pixel++) {
+        *destination++ = color_map[pixel].ch.red;
+        *destination++ = color_map[pixel].ch.green;
+        *destination++ = color_map[pixel].ch.blue;
     }
 #endif
 
-    // copy a buffer's content to a specific area of the display
-    esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
+    esp_lcd_panel_draw_bitmap(panel, x_start, area->y1, x_end + 1,
+                              area->y2 + 1, color_map);
 }
 
-void example_lvgl_rounder_cb(struct _lv_disp_drv_t *disp_drv, lv_area_t *area)
+static void round_display_area(lv_disp_drv_t *driver, lv_area_t *area)
 {
-    uint16_t x1 = area->x1;
-    uint16_t x2 = area->x2;
+    (void)driver;
 
-    uint16_t y1 = area->y1;
-    uint16_t y2 = area->y2;
+    uint16_t x_start = area->x1;
+    uint16_t x_end = area->x2;
+    uint16_t y_start = area->y1;
+    uint16_t y_end = area->y2;
 
-    // round the start of coordinate down to the nearest 2M number
-    area->x1 = (x1 >> 1) << 1;
-    area->y1 = (y1 >> 1) << 1;
-    // round the end of coordinate up to the nearest 2N+1 number
-    area->x2 = ((x2 >> 1) << 1) + 1;
-    area->y2 = ((y2 >> 1) << 1) + 1;
+    area->x1 = (x_start >> 1) << 1;
+    area->y1 = (y_start >> 1) << 1;
+    area->x2 = ((x_end >> 1) << 1) + 1;
+    area->y2 = ((y_end >> 1) << 1) + 1;
 }
 
-static void example_lvgl_touch_cb(lv_indev_drv_t *drv, lv_indev_data_t *data)
+static void read_touch_input(lv_indev_drv_t *driver, lv_indev_data_t *data)
 {
-    uint16_t tp_x;
-    uint16_t tp_y;
-    uint8_t win = getTouch(&tp_x,&tp_y);
-    if (win)
-    {
-        data->point.x = tp_x;
-        data->point.y = tp_y;
-        data->state = LV_INDEV_STATE_PRESSED;
+    (void)driver;
+    static bool error_already_logged;
+    uint16_t x = 0;
+    uint16_t y = 0;
+    bool pressed = false;
+
+    esp_err_t err = touch_bsp_read(&x, &y, &pressed);
+    if (err != ESP_OK) {
+        if (!error_already_logged) {
+            ESP_LOGW(TAG, "Touch read failed: %s", esp_err_to_name(err));
+            error_already_logged = true;
+        }
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
     }
-    else 
-    {
+    error_already_logged = false;
+
+    if (pressed) {
+        data->point.x = x;
+        data->point.y = y;
+        data->state = LV_INDEV_STATE_PRESSED;
+    } else {
         data->state = LV_INDEV_STATE_RELEASED;
     }
 }
 
-static void example_increase_lvgl_tick(void *arg)
+static void increment_lvgl_tick(void *arg)
 {
-    /* Tell LVGL how many milliseconds has elapsed */
-    lv_tick_inc(EXAMPLE_LVGL_TICK_PERIOD_MS);
+    (void)arg;
+    lv_tick_inc(LVGL_TICK_PERIOD_MS);
 }
 
-static bool example_lvgl_lock(int timeout_ms)
+static bool lock_lvgl(int timeout_ms)
 {
-    assert(lvgl_mux && "bsp_display_start must be called first");
+    assert(lvgl_mutex != NULL);
 
-    const TickType_t timeout_ticks = (timeout_ms == -1) ? portMAX_DELAY : pdMS_TO_TICKS(timeout_ms);
-    return xSemaphoreTake(lvgl_mux, timeout_ticks) == pdTRUE;
+    TickType_t timeout_ticks = timeout_ms == -1
+                                   ? portMAX_DELAY
+                                   : pdMS_TO_TICKS(timeout_ms);
+    return xSemaphoreTake(lvgl_mutex, timeout_ticks) == pdTRUE;
 }
 
-static void example_lvgl_unlock(void)
+static void unlock_lvgl(void)
 {
-    assert(lvgl_mux && "bsp_display_start must be called first");
-    xSemaphoreGive(lvgl_mux);
+    assert(lvgl_mutex != NULL);
+    xSemaphoreGive(lvgl_mutex);
 }
 
-static void example_lvgl_port_task(void *arg)
+static void lvgl_task(void *arg)
 {
+    (void)arg;
     ESP_LOGI(TAG, "Starting LVGL task");
-    uint32_t task_delay_ms = EXAMPLE_LVGL_TASK_MAX_DELAY_MS;
-    while (1) {
-        // Lock the mutex due to the LVGL APIs are not thread-safe
-        if (example_lvgl_lock(-1)) {
-            task_delay_ms = lv_timer_handler();
-            // Release the mutex
-            example_lvgl_unlock();
+
+    uint32_t delay_ms = LVGL_TASK_MAX_DELAY_MS;
+    while (true) {
+        if (lock_lvgl(-1)) {
+            delay_ms = lv_timer_handler();
+            unlock_lvgl();
         }
-        if (task_delay_ms > EXAMPLE_LVGL_TASK_MAX_DELAY_MS) {
-            task_delay_ms = EXAMPLE_LVGL_TASK_MAX_DELAY_MS;
-        } else if (task_delay_ms < EXAMPLE_LVGL_TASK_MIN_DELAY_MS) {
-            task_delay_ms = EXAMPLE_LVGL_TASK_MIN_DELAY_MS;
+
+        if (delay_ms > LVGL_TASK_MAX_DELAY_MS) {
+            delay_ms = LVGL_TASK_MAX_DELAY_MS;
+        } else if (delay_ms < LVGL_TASK_MIN_DELAY_MS) {
+            delay_ms = LVGL_TASK_MIN_DELAY_MS;
         }
-        vTaskDelay(pdMS_TO_TICKS(task_delay_ms));
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
+}
+
+static esp_lcd_panel_handle_t initialize_lcd_panel(void)
+{
+#if LCD_BACKLIGHT_GPIO >= 0
+    ESP_LOGI(TAG, "Turning off LCD backlight during initialization");
+    const gpio_config_t backlight_config = {
+        .mode = GPIO_MODE_OUTPUT,
+        .pin_bit_mask = 1ULL << LCD_BACKLIGHT_GPIO,
+    };
+    ESP_ERROR_CHECK(gpio_config(&backlight_config));
+    ESP_ERROR_CHECK(gpio_set_level(LCD_BACKLIGHT_GPIO, LCD_BACKLIGHT_OFF_LEVEL));
+#endif
+
+    ESP_LOGI(TAG, "Initializing QSPI bus");
+    const spi_bus_config_t bus_config = SH8601_PANEL_BUS_QSPI_CONFIG(
+        LCD_CLOCK_GPIO, LCD_DATA0_GPIO, LCD_DATA1_GPIO, LCD_DATA2_GPIO,
+        LCD_DATA3_GPIO, LCD_WIDTH * LCD_HEIGHT * LCD_BITS_PER_PIXEL / 8);
+    ESP_ERROR_CHECK(spi_bus_initialize(LCD_SPI_HOST, &bus_config, SPI_DMA_CH_AUTO));
+
+    ESP_LOGI(TAG, "Creating LCD panel connection");
+    esp_lcd_panel_io_handle_t panel_io = NULL;
+    const esp_lcd_panel_io_spi_config_t io_config_template =
+        SH8601_PANEL_IO_QSPI_CONFIG(LCD_CHIP_SELECT_GPIO,
+                                    notify_flush_complete, &display_driver);
+    esp_lcd_panel_io_spi_config_t io_config = io_config_template;
+    io_config.flags.psram_dma_direct = true;
+
+    sh8601_vendor_config_t vendor_config = {
+        .flags = {.use_qspi_interface = 1},
+    };
+    const esp_lcd_panel_dev_config_t panel_config = {
+        .reset_gpio_num = LCD_RESET_GPIO,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = LCD_BITS_PER_PIXEL,
+        .vendor_config = &vendor_config,
+    };
+
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(
+        (esp_lcd_spi_bus_handle_t)LCD_SPI_HOST, &io_config, &panel_io));
+
+    bool is_sh8601 = lcd_controller_id == LCD_CONTROLLER_SH8601;
+    vendor_config.init_cmds = is_sh8601 ? sh8601_init_commands : co5300_init_commands;
+    vendor_config.init_cmds_size = is_sh8601
+        ? sizeof(sh8601_init_commands) / sizeof(sh8601_init_commands[0])
+        : sizeof(co5300_init_commands) / sizeof(co5300_init_commands[0]);
+
+    esp_lcd_panel_handle_t panel = NULL;
+    ESP_LOGI(TAG, "Initializing %s panel driver", is_sh8601 ? "SH8601" : "CO5300");
+    ESP_ERROR_CHECK(esp_lcd_new_panel_sh8601(panel_io, &panel_config, &panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
+
+#if LCD_BACKLIGHT_GPIO >= 0
+    ESP_ERROR_CHECK(gpio_set_level(LCD_BACKLIGHT_GPIO, LCD_BACKLIGHT_ON_LEVEL));
+#endif
+
+    return panel;
+}
+
+static lv_disp_t *register_lvgl_display(esp_lcd_panel_handle_t panel)
+{
+    lv_init();
+
+    // Two full-screen PSRAM buffers let LVGL prepare the next frame while
+    // the display transfers the current one.
+    size_t buffer_pixels = LCD_WIDTH * LCD_DRAW_BUFFER_HEIGHT;
+    lv_color_t *buffer_1 = heap_caps_malloc(
+        buffer_pixels * sizeof(lv_color_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    lv_color_t *buffer_2 = heap_caps_malloc(
+        buffer_pixels * sizeof(lv_color_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    assert(buffer_1 != NULL && buffer_2 != NULL);
+    lv_disp_draw_buf_init(&display_draw_buffer, buffer_1, buffer_2, buffer_pixels);
+
+    lv_disp_drv_init(&display_driver);
+    display_driver.hor_res = LCD_WIDTH;
+    display_driver.ver_res = LCD_HEIGHT;
+    display_driver.flush_cb = display_flush;
+    display_driver.rounder_cb = round_display_area;
+    display_driver.draw_buf = &display_draw_buffer;
+    display_driver.user_data = panel;
+#ifdef LCD_ROTATE_90
+    display_driver.sw_rotate = 1;
+    display_driver.rotated = LV_DISP_ROT_270;
+#endif
+
+    return lv_disp_drv_register(&display_driver);
+}
+
+static void register_touch_input(lv_disp_t *display)
+{
+    static lv_indev_drv_t input_driver;
+    lv_indev_drv_init(&input_driver);
+    input_driver.type = LV_INDEV_TYPE_POINTER;
+    input_driver.disp = display;
+    input_driver.read_cb = read_touch_input;
+    lv_indev_drv_register(&input_driver);
+}
+
+static void start_lvgl_tick_timer(void)
+{
+    const esp_timer_create_args_t timer_config = {
+        .callback = increment_lvgl_tick,
+        .name = "lvgl_tick",
+    };
+    esp_timer_handle_t timer = NULL;
+    ESP_ERROR_CHECK(esp_timer_create(&timer_config, &timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(timer, LVGL_TICK_PERIOD_MS * 1000));
 }
 
 void app_main(void)
 {
-    READ_LCD_ID = read_lcd_id();
-    static lv_disp_draw_buf_t disp_buf; // contains internal graphic buffer(s) called draw buffer(s)
-    static lv_disp_drv_t disp_drv;      // contains callback functions
+    lcd_controller_id = read_lcd_id();
+    esp_lcd_panel_handle_t panel = initialize_lcd_panel();
+    ESP_ERROR_CHECK(touch_bsp_init());
+    lv_disp_t *display = register_lvgl_display(panel);
+    register_touch_input(display);
+    start_lvgl_tick_timer();
 
-#if EXAMPLE_PIN_NUM_BK_LIGHT >= 0
-    ESP_LOGI(TAG, "Turn off LCD backlight");
-    gpio_config_t bk_gpio_config = {
-        .mode = GPIO_MODE_OUTPUT,
-        .pin_bit_mask = 1ULL << EXAMPLE_PIN_NUM_BK_LIGHT
-    };
-    ESP_ERROR_CHECK(gpio_config(&bk_gpio_config));
-#endif
+    lvgl_mutex = xSemaphoreCreateMutex();
+    assert(lvgl_mutex != NULL);
 
-    ESP_LOGI(TAG, "Initialize SPI bus");
-    const spi_bus_config_t buscfg = SH8601_PANEL_BUS_QSPI_CONFIG(EXAMPLE_PIN_NUM_LCD_PCLK,
-                                                                 EXAMPLE_PIN_NUM_LCD_DATA0,
-                                                                 EXAMPLE_PIN_NUM_LCD_DATA1,
-                                                                 EXAMPLE_PIN_NUM_LCD_DATA2,
-                                                                 EXAMPLE_PIN_NUM_LCD_DATA3,
-                                                                 EXAMPLE_LCD_H_RES * EXAMPLE_LCD_V_RES * LCD_BIT_PER_PIXEL / 8);
-    ESP_ERROR_CHECK(spi_bus_initialize(LCD_HOST, &buscfg, SPI_DMA_CH_AUTO));
-
-    ESP_LOGI(TAG, "Install panel IO");
-    esp_lcd_panel_io_handle_t io_handle = NULL;
-    esp_lcd_panel_io_spi_config_t io_config = SH8601_PANEL_IO_QSPI_CONFIG(
-        EXAMPLE_PIN_NUM_LCD_CS, example_notify_lvgl_flush_ready, &disp_drv);
-    io_config.flags.psram_dma_direct = true;
-    sh8601_vendor_config_t vendor_config = {
-        .flags = {
-            .use_qspi_interface = 1,
-        },
-    };
-    // Attach the LCD to the SPI bus
-    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &io_config, &io_handle));
-
-    esp_lcd_panel_handle_t panel_handle = NULL;
-    const esp_lcd_panel_dev_config_t panel_config = {
-        .reset_gpio_num = EXAMPLE_PIN_NUM_LCD_RST,
-        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
-        .bits_per_pixel = LCD_BIT_PER_PIXEL,
-        .vendor_config = &vendor_config,
-    };
-    vendor_config.init_cmds = (READ_LCD_ID == SH8601_ID) ? sh8601_lcd_init_cmds : co5300_lcd_init_cmds;
-    vendor_config.init_cmds_size = (READ_LCD_ID == SH8601_ID) ? sizeof(sh8601_lcd_init_cmds) / sizeof(sh8601_lcd_init_cmds[0]) : sizeof(co5300_lcd_init_cmds) / sizeof(co5300_lcd_init_cmds[0]);
-    ESP_LOGI(TAG, "Install SH8601 panel driver");
-    ESP_ERROR_CHECK(esp_lcd_new_panel_sh8601(io_handle, &panel_config, &panel_handle));
-    ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
-    ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
-    // user can flush pre-defined pattern to the screen before we turn on the screen or backlight
-    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
-
-    Touch_Init(); // Touch initialization
-
-#if EXAMPLE_PIN_NUM_BK_LIGHT >= 0
-    ESP_LOGI(TAG, "Turn on LCD backlight");
-    gpio_set_level(EXAMPLE_PIN_NUM_BK_LIGHT, EXAMPLE_LCD_BK_LIGHT_ON_LEVEL);
-#endif
-
-    ESP_LOGI(TAG, "Initialize LVGL library");
-    lv_init();
-    // A full-screen buffer makes full-screen changes flush in a single transfer.
-    size_t lvgl_buffer_pixels = EXAMPLE_LCD_H_RES * EXAMPLE_LVGL_BUF_HEIGHT;
-    lv_color_t *buf1 = heap_caps_malloc(lvgl_buffer_pixels * sizeof(lv_color_t),
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-    lv_color_t *buf2 = heap_caps_malloc(lvgl_buffer_pixels * sizeof(lv_color_t),
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-    assert(buf1 && buf2);
-    lv_disp_draw_buf_init(&disp_buf, buf1, buf2, lvgl_buffer_pixels);
-
-    ESP_LOGI(TAG, "Register display driver to LVGL");
-    lv_disp_drv_init(&disp_drv);
-    disp_drv.hor_res = EXAMPLE_LCD_H_RES;
-    disp_drv.ver_res = EXAMPLE_LCD_V_RES;
-    disp_drv.flush_cb = example_lvgl_flush_cb;
-    disp_drv.rounder_cb = example_lvgl_rounder_cb;
-    disp_drv.draw_buf = &disp_buf;
-    disp_drv.user_data = panel_handle;
-#ifdef EXAMPLE_Rotate_90
-    disp_drv.sw_rotate = 1;
-    disp_drv.rotated = LV_DISP_ROT_270;
-#endif
-    lv_disp_t *disp = lv_disp_drv_register(&disp_drv);
-
-    ESP_LOGI(TAG, "Install LVGL tick timer");
-    // Tick interface for LVGL (using esp_timer to generate 2ms periodic event)
-    const esp_timer_create_args_t lvgl_tick_timer_args = {
-        .callback = &example_increase_lvgl_tick,
-        .name = "lvgl_tick"
-    };
-    esp_timer_handle_t lvgl_tick_timer = NULL;
-    ESP_ERROR_CHECK(esp_timer_create(&lvgl_tick_timer_args, &lvgl_tick_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(lvgl_tick_timer, EXAMPLE_LVGL_TICK_PERIOD_MS * 1000));
-
-    static lv_indev_drv_t indev_drv;    // Input device driver (Touch)
-    lv_indev_drv_init(&indev_drv);
-    indev_drv.type = LV_INDEV_TYPE_POINTER;
-    indev_drv.disp = disp;
-    indev_drv.read_cb = example_lvgl_touch_cb;
-    lv_indev_drv_register(&indev_drv);
-
-
-    lvgl_mux = xSemaphoreCreateMutex();
-    assert(lvgl_mux);
-
-    if (example_lvgl_lock(-1)) {
+    if (lock_lvgl(-1)) {
         boot_screen_create();
         boot_start();
-        lv_refr_now(disp);
-        example_lvgl_unlock();
+        lv_refr_now(display);
+        unlock_lvgl();
     }
 
-    xTaskCreate(example_lvgl_port_task, "LVGL", EXAMPLE_LVGL_TASK_STACK_SIZE, NULL, EXAMPLE_LVGL_TASK_PRIORITY, NULL);
+    BaseType_t task_created = xTaskCreate(lvgl_task, "LVGL",
+                                          LVGL_TASK_STACK_SIZE, NULL,
+                                          LVGL_TASK_PRIORITY, NULL);
+    configASSERT(task_created == pdPASS);
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    ESP_LOGI(TAG, "Start center-cluster application");
-    // Lock the mutex due to the LVGL APIs are not thread-safe
-    if (example_lvgl_lock(-1)) {
+    ESP_LOGI(TAG, "Starting gauge application");
+    if (lock_lvgl(-1)) {
         cluster_app_start();
-        example_lvgl_unlock();
+        unlock_lvgl();
     }
 }

@@ -1,6 +1,6 @@
 # Audi-Style ESP32-S3 Gauge Cluster
 
-A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It combines the project's ESP32-S3 display setup with three pages for RPM/gear, boost/AFR/lambda, and coolant/oil temperature.
+A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It combines the project's ESP32-S3 display setup with gauge, acceleration-timer, and read-only diagnostics pages.
 
 | Platform | Display | Framework |
 |---|---|---|
@@ -20,7 +20,7 @@ A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It com
 ## Features
 
 - Black, white, and red Audi-inspired styling.
-- Horizontal touch swiping between three gauge pages, with boost/AFR in the center.
+- Horizontal touch swiping between three gauge pages and two utility pages.
 - Double-tap the boost page to switch its lower readout between gasoline-equivalent AFR and lambda.
 - Startup screen with the supplied Audi-rings image, followed by a fade to the gauges.
 - VW MLB CAN decoding for vehicle speed, charge pressure, and temperatures.
@@ -31,6 +31,8 @@ A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It com
   - Oil temperature above **130 °C**.
   - AFR above **13.0** (lambda above **0.884**) while boost is above **7 PSI**.
 - CAN-speed odometer accumulation saved to NVS.
+- Automatic 0–100 km/h acceleration timer using the CAN speed signal.
+- Read-only engine ECU diagnostics for stored, pending, permanent, and UDS fault codes.
 - Two UART transmit outputs with the existing 26-byte gauge packet format.
 
 GPS and GPS-dependent lap timing are not included.
@@ -39,11 +41,15 @@ GPS and GPS-dependent lap timing are not included.
 
 | Position | Page | Display |
 |---|---|---|
-| Left | **RPM / Gear** | Large centered gear number with an unnumbered **0–7000 RPM** progress arc; the background flashes solid red at or above **6000 RPM** |
-| Center (startup) | **Boost / AFR** | Half-dial, red needle, PSI scale from **-15 to 30**, plus measured AFR/lambda and target |
-| Right | **Temperatures** | Coolant dial (**70–120 °C**) and oil dial (**60–140 °C**) |
+| Gauge page | **RPM / Gear** | Large centered gear number with an unnumbered **0–7000 RPM** progress arc; the background flashes solid red at or above **6000 RPM** |
+| Gauge page | **Boost / AFR** | Half-dial, red needle, PSI scale from **-15 to 30**, plus measured AFR/lambda and target |
+| Gauge page | **Temperatures** | Coolant dial (**70–120 °C**) and oil dial (**60–140 °C**) |
+| Utility page | **0–100 km/h** | Arms below **1 km/h**, starts when speed reaches **1 km/h**, and finishes at **100 km/h**; requires a valid CAN speed signal |
+| Utility page | **Diagnostics** | Reads engine ECU stored, pending, permanent, and UDS fault codes; it does not clear codes |
 
 For a display-only tachometer test, long-press the RPM/gear page to simulate a 1–2–3 pull. It holds in third gear until you long-press again; simulated values do not affect CAN data or UART output.
+
+The acceleration timer starts automatically after the vehicle stops and begins moving. The diagnostics page scans when opened; its scan button can request another read.
 
 Double-tap anywhere on the boost page to switch between AFR and lambda. AFR is calculated as `lambda x 14.7`, assuming gasoline stoichiometry; target AFR is converted the same way. The boost scale marks are **-15, -7, 0, 7, 15, 22, and 30 PSI**.
 
@@ -132,9 +138,13 @@ The project uses a custom partition table with a 3 MB factory application partit
 | `main/tach_ui/` | Gauge pages, fonts, and startup image |
 | `main/canbus/canbus.c` | CAN bitrate detection and VW MLB signal decoding |
 | `main/canbus/protocols/vw_mlb.json` | Reference signal database; not loaded by firmware |
-| `main/cluster_app.c` | Gauge warnings, odometer integration, and UART packets |
+| `main/cluster_app.c` | Gauge display updates, rev-limit controls, and session peak views |
+| `main/cluster_telemetry.c` | CAN-to-gauge data mapping, odometer updates, and UART packets |
+| `main/acceleration_timer.c` | 0–100 km/h timer state and display text |
+| `main/diagnostics_page.c` | Read-only DTC display formatting |
 | `main/odometer/` | NVS-backed distance storage |
-| `components/touch_bsp/` | FT3168 touch-controller support |
+| `components/touch_bsp/` | FT3168 I2C touch-controller support |
+| `components/read_lcd_id_bsp/` | LCD controller ID detection |
 
 ## Notes and limitations
 

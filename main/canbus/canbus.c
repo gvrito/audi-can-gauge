@@ -16,22 +16,18 @@ static portMUX_TYPE dtc_mux = portMUX_INITIALIZER_UNLOCKED;
 static can_dtc_snapshot_t dtc_snapshot;
 static bool dtc_scan_request_pending;
 
-static const int can_rates[] = {
+static const int can_bitrates[] = {
     1000000,
     500000,
     250000,
     125000
 };
 
-#define NUM_RATES (sizeof(can_rates)/sizeof(can_rates[0]))
-
-
-// =======================================================
-// GPIO CONFIG
-// =======================================================
-
 #define CAN_TX GPIO_NUM_43
 #define CAN_RX GPIO_NUM_44
+#define CAN_ID_SPEED 0x100
+#define CAN_ID_BOOST 0x107
+#define CAN_ID_TEMPERATURES 0x640
 #define ENGINE_ECU_REQUEST_ID 0x7E0
 #define ENGINE_ECU_RESPONSE_ID 0x7E8
 #define MODE22_ENGINE_SPEED_DID 0xF40C
@@ -48,24 +44,21 @@ static const int can_rates[] = {
 #define BAR_TO_PSI 14.5037738f
 #define ATMOSPHERIC_PRESSURE_BAR 1.0f
 
+// CAN values are marked invalid when their source stops updating.
+// OBD-II services are queried before the UDS fault-code request.
 static const uint8_t obd_dtc_modes[OBD_DTC_CATEGORY_COUNT] = {
     0x03, 0x07, 0x0A
 };
 
-// =======================================================
-// GLOBAL DATA
-// =======================================================
-
 volatile can_dash_data_t can_data = {0};
 
-// =======================================================
-// VW MLB FRAME DECODER
-// =======================================================
-
-static uint32_t extract_little_endian(const uint8_t *data, uint8_t start_bit, uint8_t bit_length)
+static uint32_t read_little_endian_signal(const uint8_t *data,
+                                          uint8_t start_bit,
+                                          uint8_t bit_length)
 {
     uint32_t value = 0;
 
+    // VW signal bit positions are numbered from the least-significant bit.
     for (uint8_t bit = 0; bit < bit_length; bit++) {
         uint8_t source_bit = start_bit + bit;
         value |= (uint32_t)((data[source_bit / 8] >> (source_bit % 8)) & 1U) << bit;
@@ -81,22 +74,25 @@ void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
     }
 
     switch (id) {
-        case 0x100: // ESP_01: ESP_v_Signal, 0.01 km/h per bit
-            can_data.speed_kph = extract_little_endian(data, 32, 16) * 0.01f;
+        case CAN_ID_SPEED: // ESP_01: speed, 0.01 km/h per bit
+            can_data.speed_kph = read_little_endian_signal(data, 32, 16) * 0.01f;
             speed_last_update_us = esp_timer_get_time();
             can_data.speed_valid = true;
             break;
 
-        case 0x107: // Motor_04: charge pressure in bar
+        case CAN_ID_BOOST: // Motor_04: charge pressure in bar
             can_data.boost_psi = (
-                extract_little_endian(data, 39, 9) * 0.01f - ATMOSPHERIC_PRESSURE_BAR
+                read_little_endian_signal(data, 39, 9) * 0.01f -
+                ATMOSPHERIC_PRESSURE_BAR
             ) * BAR_TO_PSI;
             can_data.boost_valid = true;
             break;
 
-        case 0x640: { // Motor_07: oil and coolant temperatures in Celsius
-            int32_t oil_temp_c = (int32_t)extract_little_endian(data, 16, 8) - 60;
-            uint32_t coolant_temp_raw = extract_little_endian(data, 24, 8);
+        case CAN_ID_TEMPERATURES: { // Motor_07: oil and coolant temperatures
+            int32_t oil_temp_c =
+                (int32_t)read_little_endian_signal(data, 16, 8) - 60;
+            uint32_t coolant_temp_raw =
+                read_little_endian_signal(data, 24, 8);
             can_data.oil_temp_f = oil_temp_c * 1.8f + 32.0f;
             can_data.coolant_temp_f = (coolant_temp_raw * 0.75f - 48.0f) * 1.8f + 32.0f;
             temperatures_last_update_us = esp_timer_get_time();
@@ -191,6 +187,7 @@ void canbus_get_dtc_snapshot(can_dtc_snapshot_t *snapshot)
 }
 
 typedef struct {
+    // ISO-TP payload reassembly state for a multi-frame diagnostic response.
     bool multi_frame;
     uint16_t expected_length;
     uint16_t received_length;
@@ -334,6 +331,7 @@ static obd_dtc_frame_result_t receive_obd_dtc_frame(
     uint8_t request_service = uds_request ? 0x19 : (uint8_t)expected_mode;
     uint8_t response_service = uds_request ? 0x59 : (uint8_t)(expected_mode + 0x40U);
     if (frame_type == 0) {
+        // A single-frame response contains its payload length in the low nibble.
         uint8_t payload_length = message->data[0] & 0x0FU;
         if (payload_length == 0 || payload_length > message->data_length_code - 1) {
             return OBD_DTC_FRAME_IGNORED;
@@ -360,6 +358,7 @@ static obd_dtc_frame_result_t receive_obd_dtc_frame(
     }
 
     if (frame_type == 1) {
+        // A first frame announces the full length; request the remaining frames.
         if (message->data_length_code < 8) {
             return OBD_DTC_FRAME_IGNORED;
         }
@@ -390,6 +389,7 @@ static obd_dtc_frame_result_t receive_obd_dtc_frame(
     }
 
     if (frame_type == 2 && rx->multi_frame) {
+        // Consecutive frames must arrive in sequence before they are appended.
         uint8_t sequence = message->data[0] & 0x0FU;
         if (sequence != rx->next_sequence || message->data_length_code < 2) {
             rx->multi_frame = false;
@@ -421,10 +421,11 @@ static obd_dtc_frame_result_t receive_obd_dtc_frame(
 }
 
 
-static twai_timing_config_t get_timing(int bitrate){
+static twai_timing_config_t get_can_timing_config(int bitrate)
+{
     twai_timing_config_t t;
 
-    switch (bitrate){
+    switch (bitrate) {
         case 1000000:
             t = (twai_timing_config_t)TWAI_TIMING_CONFIG_1MBITS();
             break;
@@ -450,7 +451,7 @@ static twai_timing_config_t get_timing(int bitrate){
 }
 
 
-int detect_can_bitrate()
+static int detect_can_bitrate(void)
 {
     twai_general_config_t g_config =
         TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX, CAN_RX, TWAI_MODE_NORMAL);
@@ -460,23 +461,26 @@ int detect_can_bitrate()
 
     twai_message_t msg;
 
-    for (int i = 0; i < NUM_RATES; i++){
-        int rate = can_rates[i];
+    const size_t bitrate_count = sizeof(can_bitrates) / sizeof(can_bitrates[0]);
+    for (size_t i = 0; i < bitrate_count; i++) {
+        int rate = can_bitrates[i];
 
-        twai_timing_config_t t_config = get_timing(rate);
+        twai_timing_config_t t_config = get_can_timing_config(rate);
 
         ESP_LOGI(TAG, "Trying CAN bitrate %d", rate);
 
         ESP_ERROR_CHECK(twai_driver_install(&g_config, &t_config, &f_config));
         ESP_ERROR_CHECK(twai_start());
 
+        // Three valid frames are enough to accept a candidate bus speed.
         int frames = 0;
         int timeout = 20;
 
-        while (timeout--){
+        while (timeout--) {
             if (twai_receive(&msg, pdMS_TO_TICKS(10)) == ESP_OK){
-                if (msg.extd || msg.rtr)
+                if (msg.extd || msg.rtr) {
                     continue;
+                }
 
                 frames++;
 
@@ -512,7 +516,7 @@ void canbus_init(void)
     twai_general_config_t g_config =
         TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX, CAN_RX, TWAI_MODE_NORMAL);
 
-    twai_timing_config_t t_config = get_timing(bitrate);
+    twai_timing_config_t t_config = get_can_timing_config(bitrate);
 
     twai_filter_config_t f_config =
         TWAI_FILTER_CONFIG_ACCEPT_ALL();
@@ -528,9 +532,13 @@ void canbus_init(void)
 // CAN RECEIVE TASK
 // =======================================================
 
-void canbus_task(void *arg){
+void canbus_task(void *arg)
+{
     (void)arg;
+    // This task serializes ECU requests so sensor polling and DTC scans never
+    // wait for responses to different requests at the same time.
     twai_message_t message;
+    // Poll one identifier at a time; the matching response echoes its DID.
     const uint16_t dids[] = {
         MODE22_ENGINE_SPEED_DID,
         MODE22_GEAR_DID,
@@ -545,6 +553,7 @@ void canbus_task(void *arg){
     bool negative_response_logged[4] = {false, false, false, false};
     int64_t next_query_us = 0;
     int64_t response_deadline_us = 0;
+    // Fault-code reads temporarily take priority over regular sensor polling.
     bool dtc_scan_active = false;
     bool pending_dtc = false;
     bool pending_dtc_uds = false;
@@ -556,8 +565,9 @@ void canbus_task(void *arg){
     int64_t lambda_last_update_us = 0;
     int64_t lambda_target_last_update_us = 0;
 
-    while (1){
+    while (true) {
         int64_t now_us = esp_timer_get_time();
+        // Consume an arriving CAN frame before scheduling another ECU request.
         if (twai_receive(&message, pdMS_TO_TICKS(10)) == ESP_OK) {
             if (pending_dtc && message.identifier == ENGINE_ECU_RESPONSE_ID) {
                 obd_dtc_frame_result_t result = receive_obd_dtc_frame(
@@ -626,6 +636,7 @@ void canbus_task(void *arg){
         }
 
         now_us = esp_timer_get_time();
+        // Do not display stale values as if they were still live.
         if (speed_last_update_us == 0 ||
             now_us - speed_last_update_us > CAN_SIGNAL_DATA_TIMEOUT_US) {
             can_data.speed_valid = false;
@@ -643,6 +654,7 @@ void canbus_task(void *arg){
             can_data.gear_valid = false;
         }
 
+        // Advance the scanner if the ECU did not finish its current response.
         if (waiting_for_response && now_us >= response_deadline_us) {
             if (pending_dtc) {
                 set_dtc_category_status(dtc_category_index, CAN_DTC_NO_RESPONSE);
@@ -658,6 +670,7 @@ void canbus_task(void *arg){
             }
         }
 
+        // Convert a button/page request into an active scan when the bus is free.
         if (!waiting_for_response && !dtc_scan_active && take_dtc_scan_request()) {
             dtc_scan_active = true;
             dtc_category_index = 0;
@@ -665,6 +678,7 @@ void canbus_task(void *arg){
             next_query_us = now_us;
         }
 
+        // Send either the next fault-code request or the next live-data query.
         if (!waiting_for_response && now_us >= next_query_us) {
             twai_message_t request = {0};
             request.identifier = ENGINE_ECU_REQUEST_ID;

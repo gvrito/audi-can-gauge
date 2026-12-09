@@ -2,6 +2,9 @@ idf_component_register(
     SRCS
         "example_qspi_with_ram.c"
         "cluster_app.c"
+        "cluster_telemetry.c"
+        "acceleration_timer.c"
+        "diagnostics_page.c"
         "tach_ui/ui.c"
         "tach_ui/screens/ui_Screen1.c"
         "tach_ui/screens/ui_gear_font.c"

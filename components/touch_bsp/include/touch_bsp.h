@@ -1,8 +1,9 @@
-#ifndef TOUCH_BSP_H
-#define TOUCH_BSP_H
+#pragma once
 
+#include <stdbool.h>
+#include <stdint.h>
 
-void Touch_Init(void);
-uint8_t getTouch(uint16_t *x,uint16_t *y);
+#include "esp_err.h"
 
-#endif
+esp_err_t touch_bsp_init(void);
+esp_err_t touch_bsp_read(uint16_t *x, uint16_t *y, bool *pressed);
