@@ -1,5 +1,6 @@
 #include "../ui.h"
 #include <stdio.h>
+#include <string.h>
 
 LV_FONT_DECLARE(ui_gear_font);
 
@@ -17,6 +18,9 @@ lv_obj_t *ui_Screen1 = NULL;
 lv_obj_t *ui_rpm_page = NULL;
 lv_obj_t *ui_boost_page = NULL;
 lv_obj_t *ui_temperature_page = NULL;
+lv_obj_t *ui_accel_page = NULL;
+lv_obj_t *ui_diagnostics_page = NULL;
+lv_obj_t *ui_diagnostics_scan_button = NULL;
 lv_obj_t *ui_tach_background = NULL;
 lv_obj_t *ui_tach_meter = NULL;
 lv_obj_t *ui_boost_meter = NULL;
@@ -43,6 +47,11 @@ static lv_obj_t *ui_label_oil_title;
 lv_obj_t *ui_rev_limit_panel;
 static lv_obj_t *ui_rev_limit_value;
 static lv_obj_t *ui_rev_limit_status;
+static lv_obj_t *ui_accel_time_label;
+static lv_obj_t *ui_accel_status_label;
+static lv_obj_t *ui_accel_speed_label;
+static lv_obj_t *ui_diagnostics_text_label;
+static lv_obj_t *ui_tileview;
 static lv_meter_indicator_t *ui_tach_redline;
 static bool lambda_mode;
 static uint32_t last_boost_page_tap;
@@ -90,6 +99,36 @@ void ui_set_peak_mode(bool boost_peak, bool temperature_peak)
         lv_label_set_text(ui_label_oil_title,
                           temperature_peak ? "OIL TEMPERATURE MAX" : "OIL TEMPERATURE");
     }
+}
+
+void ui_set_accel_timer(const char *elapsed, const char *status, const char *speed)
+{
+    if (ui_accel_time_label != NULL &&
+        strcmp(lv_label_get_text(ui_accel_time_label), elapsed) != 0) {
+        lv_label_set_text(ui_accel_time_label, elapsed);
+    }
+    if (ui_accel_status_label != NULL &&
+        strcmp(lv_label_get_text(ui_accel_status_label), status) != 0) {
+        lv_label_set_text(ui_accel_status_label, status);
+    }
+    if (ui_accel_speed_label != NULL &&
+        strcmp(lv_label_get_text(ui_accel_speed_label), speed) != 0) {
+        lv_label_set_text(ui_accel_speed_label, speed);
+    }
+}
+
+void ui_set_diagnostics_text(const char *text)
+{
+    if (ui_diagnostics_text_label != NULL &&
+        strcmp(lv_label_get_text(ui_diagnostics_text_label), text) != 0) {
+        lv_label_set_text(ui_diagnostics_text_label, text);
+    }
+}
+
+bool ui_is_diagnostics_page_active(void)
+{
+    return ui_tileview != NULL && ui_diagnostics_page != NULL &&
+           lv_tileview_get_tile_act(ui_tileview) == ui_diagnostics_page;
 }
 
 static lv_obj_t *create_label(lv_obj_t *parent, const char *text, const lv_font_t *font,
@@ -478,6 +517,72 @@ static void create_temperature_page(lv_obj_t *tile)
     lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
 }
 
+static void create_accel_page(lv_obj_t *tile)
+{
+    ui_accel_page = tile;
+    style_tile(tile);
+
+    const lv_color_t white = lv_color_hex(0xF2F2EF);
+    create_label(tile, "0-100 KM/H", &lv_font_montserrat_16, 54, white);
+    ui_accel_time_label = create_label(tile, "--.--", &lv_font_montserrat_48, 154, white);
+    create_label(tile, "SECONDS", &lv_font_montserrat_14, 220,
+                 lv_color_hex(0xB6B8BA));
+    ui_accel_status_label = create_label(tile, "WAITING FOR SPEED",
+                                         &lv_font_montserrat_16, 294, white);
+    ui_accel_speed_label = create_label(tile, "SPEED --.- KM/H",
+                                        &lv_font_montserrat_14, 334,
+                                        lv_color_hex(0xB6B8BA));
+}
+
+static void create_diagnostics_page(lv_obj_t *tile)
+{
+    ui_diagnostics_page = tile;
+    style_tile(tile);
+
+    const lv_color_t white = lv_color_hex(0xF2F2EF);
+    create_label(tile, "ENGINE DIAGNOSTICS", &lv_font_montserrat_16, 16, white);
+    create_label(tile, "READ ONLY - OBD-II + UDS DTCs",
+                 &lv_font_montserrat_12, 44, lv_color_hex(0xB6B8BA));
+
+    ui_diagnostics_scan_button = lv_btn_create(tile);
+    lv_obj_set_size(ui_diagnostics_scan_button, 142, 40);
+    lv_obj_align(ui_diagnostics_scan_button, LV_ALIGN_TOP_MID, 0, 68);
+    lv_obj_set_style_bg_color(ui_diagnostics_scan_button, lv_color_hex(0x303030),
+                              LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ui_diagnostics_scan_button, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ui_diagnostics_scan_button, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(ui_diagnostics_scan_button, 10, LV_PART_MAIN);
+
+    lv_obj_t *scan_label = lv_label_create(ui_diagnostics_scan_button);
+    lv_label_set_text(scan_label, "SCAN CODES");
+    lv_obj_set_style_text_color(scan_label, white, LV_PART_MAIN);
+    lv_obj_set_style_text_font(scan_label, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_center(scan_label);
+
+    lv_obj_t *scroll = lv_obj_create(tile);
+    lv_obj_set_size(scroll, 418, 330);
+    lv_obj_set_pos(scroll, 24, 122);
+    lv_obj_set_style_bg_color(scroll, lv_color_hex(0x101010), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(scroll, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(scroll, lv_color_hex(0x454545), LV_PART_MAIN);
+    lv_obj_set_style_border_width(scroll, 1, LV_PART_MAIN);
+    lv_obj_set_style_radius(scroll, 12, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(scroll, 12, LV_PART_MAIN);
+    lv_obj_set_scroll_dir(scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(scroll, LV_SCROLLBAR_MODE_AUTO);
+
+    ui_diagnostics_text_label = lv_label_create(scroll);
+    lv_label_set_text(ui_diagnostics_text_label, "Open this page to scan the ECU.");
+    lv_label_set_long_mode(ui_diagnostics_text_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(ui_diagnostics_text_label, 390);
+    lv_obj_set_style_text_color(ui_diagnostics_text_label, white, LV_PART_MAIN);
+    lv_obj_set_style_text_font(ui_diagnostics_text_label, &lv_font_montserrat_16,
+                               LV_PART_MAIN);
+    lv_obj_set_style_text_line_space(ui_diagnostics_text_label, 4, LV_PART_MAIN);
+    lv_obj_clear_flag(ui_diagnostics_text_label,
+                      LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+}
+
 void ui_Screen1_screen_init(void)
 {
     lambda_mode = false;
@@ -489,23 +594,31 @@ void ui_Screen1_screen_init(void)
     lv_obj_set_style_border_width(ui_Screen1, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(ui_Screen1, 0, LV_PART_MAIN);
 
-    lv_obj_t *tileview = lv_tileview_create(ui_Screen1);
-    lv_obj_set_size(tileview, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-    lv_obj_set_pos(tileview, 0, 0);
-    lv_obj_set_scroll_dir(tileview, LV_DIR_HOR);
-    lv_obj_set_scrollbar_mode(tileview, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_set_style_bg_color(tileview, lv_color_black(), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(tileview, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_width(tileview, 0, LV_PART_MAIN);
-    lv_obj_set_style_pad_all(tileview, 0, LV_PART_MAIN);
+    ui_tileview = lv_tileview_create(ui_Screen1);
+    lv_obj_set_size(ui_tileview, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    lv_obj_set_pos(ui_tileview, 0, 0);
+    lv_obj_set_scroll_dir(ui_tileview, LV_DIR_HOR);
+    lv_obj_set_scrollbar_mode(ui_tileview, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_style_bg_color(ui_tileview, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(ui_tileview, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(ui_tileview, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(ui_tileview, 0, LV_PART_MAIN);
 
-    lv_obj_t *rpm_tile = lv_tileview_add_tile(tileview, 0, 0, LV_DIR_RIGHT);
-    lv_obj_t *boost_tile = lv_tileview_add_tile(tileview, 1, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
-    lv_obj_t *temperature_tile = lv_tileview_add_tile(tileview, 2, 0, LV_DIR_LEFT);
+    lv_obj_t *rpm_tile = lv_tileview_add_tile(ui_tileview, 0, 0, LV_DIR_RIGHT);
+    lv_obj_t *boost_tile = lv_tileview_add_tile(
+        ui_tileview, 1, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
+    lv_obj_t *temperature_tile = lv_tileview_add_tile(
+        ui_tileview, 2, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
+    lv_obj_t *accel_tile = lv_tileview_add_tile(
+        ui_tileview, 3, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
+    lv_obj_t *diagnostics_tile = lv_tileview_add_tile(
+        ui_tileview, 4, 0, LV_DIR_LEFT);
     create_rpm_page(rpm_tile);
     create_boost_page(boost_tile);
     create_temperature_page(temperature_tile);
-    lv_obj_set_tile_id(tileview, 1, 0, LV_ANIM_OFF);
+    create_accel_page(accel_tile);
+    create_diagnostics_page(diagnostics_tile);
+    lv_obj_set_tile_id(ui_tileview, 1, 0, LV_ANIM_OFF);
 }
 
 void ui_Screen1_screen_destroy(void)
@@ -518,6 +631,14 @@ void ui_Screen1_screen_destroy(void)
     ui_rpm_page = NULL;
     ui_boost_page = NULL;
     ui_temperature_page = NULL;
+    ui_accel_page = NULL;
+    ui_diagnostics_page = NULL;
+    ui_diagnostics_scan_button = NULL;
+    ui_accel_time_label = NULL;
+    ui_accel_status_label = NULL;
+    ui_accel_speed_label = NULL;
+    ui_diagnostics_text_label = NULL;
+    ui_tileview = NULL;
     ui_tach_background = NULL;
     ui_tach_meter = NULL;
     ui_boost_meter = NULL;

@@ -23,6 +23,9 @@ extern lv_obj_t *ui_Screen1;
 extern lv_obj_t *ui_rpm_page;
 extern lv_obj_t *ui_boost_page;
 extern lv_obj_t *ui_temperature_page;
+extern lv_obj_t *ui_accel_page;
+extern lv_obj_t *ui_diagnostics_page;
+extern lv_obj_t *ui_diagnostics_scan_button;
 extern lv_obj_t *ui_tach_background;
 extern lv_obj_t *ui_tach_meter;
 extern lv_obj_t *ui_boost_meter;
@@ -46,6 +49,9 @@ extern bool ui_is_lambda_mode(void);
 extern void ui_set_rev_limit(uint16_t rpm);
 extern void ui_set_rev_limit_adjustment(bool visible, uint16_t rpm, bool save_failed);
 extern void ui_set_peak_mode(bool boost_peak, bool temperature_peak);
+extern void ui_set_accel_timer(const char *elapsed, const char *status, const char *speed);
+extern void ui_set_diagnostics_text(const char *text);
+extern bool ui_is_diagnostics_page_active(void);
 
 // CUSTOM VARIABLES
 

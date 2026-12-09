@@ -7,9 +7,14 @@
 #include "esp_log.h"
 
 #include <stddef.h>
+#include <string.h>
 
 static const char *TAG = "CANBUS";
 static int64_t temperatures_last_update_us;
+static int64_t speed_last_update_us;
+static portMUX_TYPE dtc_mux = portMUX_INITIALIZER_UNLOCKED;
+static can_dtc_snapshot_t dtc_snapshot;
+static bool dtc_scan_request_pending;
 
 static const int can_rates[] = {
     1000000,
@@ -37,8 +42,15 @@ static const int can_rates[] = {
 #define MODE22_RESPONSE_TIMEOUT_US 300000
 #define MODE22_DATA_TIMEOUT_US 1000000
 #define CAN_SIGNAL_DATA_TIMEOUT_US 1000000
+#define OBD_DTC_BUFFER_SIZE 512
+#define OBD_DTC_CATEGORY_COUNT 3
+#define UDS_DTC_CATEGORY_INDEX OBD_DTC_CATEGORY_COUNT
 #define BAR_TO_PSI 14.5037738f
 #define ATMOSPHERIC_PRESSURE_BAR 1.0f
+
+static const uint8_t obd_dtc_modes[OBD_DTC_CATEGORY_COUNT] = {
+    0x03, 0x07, 0x0A
+};
 
 // =======================================================
 // GLOBAL DATA
@@ -71,6 +83,8 @@ void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
     switch (id) {
         case 0x100: // ESP_01: ESP_v_Signal, 0.01 km/h per bit
             can_data.speed_kph = extract_little_endian(data, 32, 16) * 0.01f;
+            speed_last_update_us = esp_timer_get_time();
+            can_data.speed_valid = true;
             break;
 
         case 0x107: // Motor_04: charge pressure in bar
@@ -153,6 +167,257 @@ static bool process_mode22_response(const twai_message_t *message, uint16_t expe
     }
 
     return true;
+}
+
+void canbus_request_dtc_scan(void)
+{
+    portENTER_CRITICAL(&dtc_mux);
+    if (!dtc_snapshot.scanning) {
+        dtc_scan_request_pending = true;
+    }
+    portEXIT_CRITICAL(&dtc_mux);
+}
+
+void canbus_get_dtc_snapshot(can_dtc_snapshot_t *snapshot)
+{
+    if (snapshot == NULL) {
+        ESP_LOGE(TAG, "Cannot copy DTC snapshot to a null pointer");
+        return;
+    }
+
+    portENTER_CRITICAL(&dtc_mux);
+    *snapshot = dtc_snapshot;
+    portEXIT_CRITICAL(&dtc_mux);
+}
+
+typedef struct {
+    bool multi_frame;
+    uint16_t expected_length;
+    uint16_t received_length;
+    uint16_t stored_length;
+    uint8_t next_sequence;
+    uint8_t payload[OBD_DTC_BUFFER_SIZE];
+} obd_dtc_rx_t;
+
+typedef enum {
+    OBD_DTC_FRAME_IGNORED,
+    OBD_DTC_FRAME_MORE,
+    OBD_DTC_FRAME_COMPLETE,
+    OBD_DTC_FRAME_PENDING,
+    OBD_DTC_FRAME_UNSUPPORTED
+} obd_dtc_frame_result_t;
+
+static void set_dtc_category_status(size_t index, can_dtc_status_t status)
+{
+    portENTER_CRITICAL(&dtc_mux);
+    dtc_snapshot.categories[index].status = status;
+    dtc_snapshot.generation++;
+    portEXIT_CRITICAL(&dtc_mux);
+}
+
+static bool take_dtc_scan_request(void)
+{
+    bool requested = false;
+    portENTER_CRITICAL(&dtc_mux);
+    if (dtc_scan_request_pending && !dtc_snapshot.scanning) {
+        dtc_scan_request_pending = false;
+        memset(&dtc_snapshot, 0, sizeof(dtc_snapshot));
+        dtc_snapshot.scanning = true;
+        dtc_snapshot.categories[0].status = CAN_DTC_SCANNING;
+        dtc_snapshot.generation++;
+        requested = true;
+    }
+    portEXIT_CRITICAL(&dtc_mux);
+    return requested;
+}
+
+static void record_dtc_response(size_t index, const uint8_t *payload,
+                                size_t payload_length, uint16_t mode,
+                                bool response_truncated)
+{
+    can_dtc_category_t category = {
+        .status = CAN_DTC_INVALID_RESPONSE,
+        .truncated = response_truncated,
+        .code_width = 2
+    };
+
+    if (payload_length == 0 || payload[0] != (uint8_t)(mode + 0x40U)) {
+        if (payload_length >= 3 && payload[0] == 0x7F && payload[1] == mode) {
+            category.status = CAN_DTC_UNSUPPORTED;
+        }
+    } else {
+        category.status = CAN_DTC_COMPLETE;
+        for (size_t offset = 1; offset + 1 < payload_length; offset += 2) {
+            uint32_t code = ((uint16_t)payload[offset] << 8) | payload[offset + 1];
+            if (code == 0) {
+                continue;
+            }
+            if (category.count == CAN_DTC_MAX_CODES) {
+                category.truncated = true;
+                break;
+            }
+            category.codes[category.count++] = code;
+        }
+    }
+
+    portENTER_CRITICAL(&dtc_mux);
+    dtc_snapshot.categories[index] = category;
+    dtc_snapshot.generation++;
+    portEXIT_CRITICAL(&dtc_mux);
+}
+
+static void record_uds_dtc_response(const uint8_t *payload, size_t payload_length,
+                                    bool response_truncated)
+{
+    can_dtc_category_t category = {
+        .status = CAN_DTC_INVALID_RESPONSE,
+        .truncated = response_truncated,
+        .code_width = 3
+    };
+
+    if (payload_length >= 3 && payload[0] == 0x59 && payload[1] == 0x02) {
+        size_t record_bytes = payload_length - 3;
+        if (record_bytes % 4 == 0 || response_truncated) {
+            category.status = CAN_DTC_COMPLETE;
+            size_t end = payload_length - (record_bytes % 4);
+            for (size_t offset = 3; offset + 3 < end; offset += 4) {
+                uint32_t code = ((uint32_t)payload[offset] << 16) |
+                                ((uint32_t)payload[offset + 1] << 8) |
+                                payload[offset + 2];
+                if (code == 0) {
+                    continue;
+                }
+                if (category.count == CAN_DTC_MAX_CODES) {
+                    category.truncated = true;
+                    break;
+                }
+                category.codes[category.count] = code;
+                category.status_bytes[category.count] = payload[offset + 3];
+                category.count++;
+            }
+        }
+    } else if (payload_length >= 3 && payload[0] == 0x7F &&
+               payload[1] == 0x19) {
+        category.status = CAN_DTC_UNSUPPORTED;
+    }
+
+    portENTER_CRITICAL(&dtc_mux);
+    dtc_snapshot.categories[UDS_DTC_CATEGORY_INDEX] = category;
+    dtc_snapshot.generation++;
+    portEXIT_CRITICAL(&dtc_mux);
+}
+
+static void finish_dtc_scan(bool *scan_active, size_t *category_index)
+{
+    *category_index += 1;
+    portENTER_CRITICAL(&dtc_mux);
+    if (*category_index >= CAN_DTC_CATEGORY_COUNT) {
+        dtc_snapshot.scanning = false;
+        *scan_active = false;
+    } else {
+        dtc_snapshot.categories[*category_index].status = CAN_DTC_SCANNING;
+    }
+    dtc_snapshot.generation++;
+    portEXIT_CRITICAL(&dtc_mux);
+}
+
+static obd_dtc_frame_result_t receive_obd_dtc_frame(
+    const twai_message_t *message, uint16_t expected_mode, bool uds_request,
+    obd_dtc_rx_t *rx)
+{
+    if (message->identifier != ENGINE_ECU_RESPONSE_ID || message->extd ||
+        message->rtr || message->data_length_code == 0) {
+        return OBD_DTC_FRAME_IGNORED;
+    }
+
+    uint8_t frame_type = message->data[0] >> 4;
+    uint8_t request_service = uds_request ? 0x19 : (uint8_t)expected_mode;
+    uint8_t response_service = uds_request ? 0x59 : (uint8_t)(expected_mode + 0x40U);
+    if (frame_type == 0) {
+        uint8_t payload_length = message->data[0] & 0x0FU;
+        if (payload_length == 0 || payload_length > message->data_length_code - 1) {
+            return OBD_DTC_FRAME_IGNORED;
+        }
+        memcpy(rx->payload, &message->data[1], payload_length);
+        if (rx->payload[0] != response_service &&
+            !(payload_length >= 3 && rx->payload[0] == 0x7F &&
+              rx->payload[1] == request_service)) {
+            return OBD_DTC_FRAME_IGNORED;
+        }
+        if (uds_request && rx->payload[0] == response_service &&
+            (payload_length < 2 || rx->payload[1] != 0x02)) {
+            return OBD_DTC_FRAME_IGNORED;
+        }
+        rx->received_length = payload_length;
+        rx->stored_length = payload_length;
+        rx->expected_length = payload_length;
+        rx->multi_frame = false;
+        if (rx->payload[0] == 0x7F) {
+            return rx->payload[2] == 0x78 ? OBD_DTC_FRAME_PENDING
+                                          : OBD_DTC_FRAME_UNSUPPORTED;
+        }
+        return OBD_DTC_FRAME_COMPLETE;
+    }
+
+    if (frame_type == 1) {
+        if (message->data_length_code < 8) {
+            return OBD_DTC_FRAME_IGNORED;
+        }
+        if (message->data[2] != response_service ||
+            (uds_request && message->data[3] != 0x02)) {
+            return OBD_DTC_FRAME_IGNORED;
+        }
+        rx->expected_length =
+            ((uint16_t)(message->data[0] & 0x0FU) << 8) | message->data[1];
+        if (rx->expected_length <= 6) {
+            return OBD_DTC_FRAME_IGNORED;
+        }
+        rx->received_length = rx->expected_length < 6 ? rx->expected_length : 6;
+        memcpy(rx->payload, &message->data[2], rx->received_length);
+        rx->stored_length = rx->received_length;
+        rx->next_sequence = 1;
+        rx->multi_frame = true;
+
+        twai_message_t flow_control = {0};
+        flow_control.identifier = ENGINE_ECU_REQUEST_ID;
+        flow_control.data_length_code = 8;
+        flow_control.data[0] = 0x30;
+        if (twai_transmit(&flow_control, 0) != ESP_OK) {
+            rx->multi_frame = false;
+            return OBD_DTC_FRAME_IGNORED;
+        }
+        return OBD_DTC_FRAME_MORE;
+    }
+
+    if (frame_type == 2 && rx->multi_frame) {
+        uint8_t sequence = message->data[0] & 0x0FU;
+        if (sequence != rx->next_sequence || message->data_length_code < 2) {
+            rx->multi_frame = false;
+            return OBD_DTC_FRAME_IGNORED;
+        }
+        rx->next_sequence = (rx->next_sequence + 1U) & 0x0FU;
+        uint16_t remaining = rx->expected_length - rx->received_length;
+        uint8_t bytes_available = message->data_length_code - 1;
+        uint16_t bytes_to_copy = remaining < bytes_available ? remaining : bytes_available;
+        uint16_t available_capacity = OBD_DTC_BUFFER_SIZE - rx->stored_length;
+        uint16_t bytes_to_store = bytes_to_copy;
+        if (bytes_to_store > available_capacity) {
+            bytes_to_store = available_capacity;
+        }
+        if (bytes_to_store > 0) {
+            memcpy(&rx->payload[rx->stored_length], &message->data[1], bytes_to_store);
+        }
+        rx->stored_length += bytes_to_store;
+        rx->received_length += bytes_to_copy;
+
+        if (rx->received_length >= rx->expected_length) {
+            rx->multi_frame = false;
+            return OBD_DTC_FRAME_COMPLETE;
+        }
+        return OBD_DTC_FRAME_MORE;
+    }
+
+    return OBD_DTC_FRAME_IGNORED;
 }
 
 
@@ -280,6 +545,12 @@ void canbus_task(void *arg){
     bool negative_response_logged[4] = {false, false, false, false};
     int64_t next_query_us = 0;
     int64_t response_deadline_us = 0;
+    bool dtc_scan_active = false;
+    bool pending_dtc = false;
+    bool pending_dtc_uds = false;
+    size_t dtc_category_index = 0;
+    uint16_t pending_dtc_mode = 0;
+    obd_dtc_rx_t dtc_rx = {0};
     int64_t engine_rpm_last_update_us = 0;
     int64_t gear_last_update_us = 0;
     int64_t lambda_last_update_us = 0;
@@ -288,7 +559,35 @@ void canbus_task(void *arg){
     while (1){
         int64_t now_us = esp_timer_get_time();
         if (twai_receive(&message, pdMS_TO_TICKS(10)) == ESP_OK) {
-            if (message.identifier == ENGINE_ECU_RESPONSE_ID &&
+            if (pending_dtc && message.identifier == ENGINE_ECU_RESPONSE_ID) {
+                obd_dtc_frame_result_t result = receive_obd_dtc_frame(
+                    &message, pending_dtc_mode, pending_dtc_uds, &dtc_rx);
+                if (result == OBD_DTC_FRAME_MORE) {
+                    response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+                } else if (result == OBD_DTC_FRAME_PENDING) {
+                    response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+                } else if (result == OBD_DTC_FRAME_COMPLETE ||
+                           result == OBD_DTC_FRAME_UNSUPPORTED) {
+                    if (result == OBD_DTC_FRAME_COMPLETE) {
+                        bool response_truncated =
+                            dtc_rx.expected_length > dtc_rx.stored_length;
+                        if (pending_dtc_uds) {
+                            record_uds_dtc_response(dtc_rx.payload, dtc_rx.stored_length,
+                                                    response_truncated);
+                        } else {
+                            record_dtc_response(
+                                dtc_category_index, dtc_rx.payload, dtc_rx.stored_length,
+                                pending_dtc_mode, response_truncated);
+                        }
+                    } else {
+                        set_dtc_category_status(dtc_category_index, CAN_DTC_UNSUPPORTED);
+                    }
+                    pending_dtc = false;
+                    waiting_for_response = false;
+                    finish_dtc_scan(&dtc_scan_active, &dtc_category_index);
+                    next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                }
+            } else if (message.identifier == ENGINE_ECU_RESPONSE_ID &&
                 process_mode22_response(&message, pending_did)) {
                 switch (pending_did) {
                     case MODE22_ENGINE_SPEED_DID:
@@ -327,6 +626,10 @@ void canbus_task(void *arg){
         }
 
         now_us = esp_timer_get_time();
+        if (speed_last_update_us == 0 ||
+            now_us - speed_last_update_us > CAN_SIGNAL_DATA_TIMEOUT_US) {
+            can_data.speed_valid = false;
+        }
         if (temperatures_last_update_us == 0 ||
             now_us - temperatures_last_update_us > CAN_SIGNAL_DATA_TIMEOUT_US) {
             can_data.temperatures_valid = false;
@@ -341,34 +644,75 @@ void canbus_task(void *arg){
         }
 
         if (waiting_for_response && now_us >= response_deadline_us) {
-            if (!timeout_logged[pending_did_index]) {
+            if (pending_dtc) {
+                set_dtc_category_status(dtc_category_index, CAN_DTC_NO_RESPONSE);
+                pending_dtc = false;
+                waiting_for_response = false;
+                finish_dtc_scan(&dtc_scan_active, &dtc_category_index);
+                next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+            } else if (!timeout_logged[pending_did_index]) {
                 ESP_LOGW(TAG, "No Mode 22 response for DID 0x%04X", pending_did);
                 timeout_logged[pending_did_index] = true;
+                waiting_for_response = false;
+                next_query_us = now_us;
             }
-            waiting_for_response = false;
+        }
+
+        if (!waiting_for_response && !dtc_scan_active && take_dtc_scan_request()) {
+            dtc_scan_active = true;
+            dtc_category_index = 0;
+            memset(&dtc_rx, 0, sizeof(dtc_rx));
             next_query_us = now_us;
         }
 
         if (!waiting_for_response && now_us >= next_query_us) {
-            pending_did_index = next_did;
-            pending_did = dids[pending_did_index];
-            next_did = (pending_did_index + 1) % (sizeof(dids) / sizeof(dids[0]));
-
             twai_message_t request = {0};
             request.identifier = ENGINE_ECU_REQUEST_ID;
             request.data_length_code = 8;
-            request.data[0] = 0x03;
-            request.data[1] = 0x22;
-            request.data[2] = (uint8_t)(pending_did >> 8);
-            request.data[3] = (uint8_t)pending_did;
 
-            if (twai_transmit(&request, 0) == ESP_OK) {
-                waiting_for_response = true;
-                response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
-                next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+            if (dtc_scan_active) {
+                pending_dtc_uds = dtc_category_index == UDS_DTC_CATEGORY_INDEX;
+                if (pending_dtc_uds) {
+                    pending_dtc_mode = 0x19;
+                    request.data[0] = 0x03;
+                    request.data[1] = 0x19;
+                    request.data[2] = 0x02;
+                    request.data[3] = 0xFF;
+                } else {
+                    pending_dtc_mode = obd_dtc_modes[dtc_category_index];
+                    request.data[0] = 0x01;
+                    request.data[1] = (uint8_t)pending_dtc_mode;
+                }
+                memset(&dtc_rx, 0, sizeof(dtc_rx));
+
+                if (twai_transmit(&request, 0) == ESP_OK) {
+                    pending_dtc = true;
+                    waiting_for_response = true;
+                    response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+                } else {
+                    ESP_LOGW(TAG, "Failed to queue DTC request for service 0x%02X",
+                             (unsigned)pending_dtc_mode);
+                    set_dtc_category_status(dtc_category_index, CAN_DTC_NO_RESPONSE);
+                    finish_dtc_scan(&dtc_scan_active, &dtc_category_index);
+                    next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                }
             } else {
-                ESP_LOGW(TAG, "Failed to queue Mode 22 request for DID 0x%04X", pending_did);
-                next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                pending_did_index = next_did;
+                pending_did = dids[pending_did_index];
+                next_did = (pending_did_index + 1) % (sizeof(dids) / sizeof(dids[0]));
+                request.data[0] = 0x03;
+                request.data[1] = 0x22;
+                request.data[2] = (uint8_t)(pending_did >> 8);
+                request.data[3] = (uint8_t)pending_did;
+
+                if (twai_transmit(&request, 0) == ESP_OK) {
+                    waiting_for_response = true;
+                    response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+                    next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                } else {
+                    ESP_LOGW(TAG, "Failed to queue Mode 22 request for DID 0x%04X", pending_did);
+                    next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                }
             }
         }
 

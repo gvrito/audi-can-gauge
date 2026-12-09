@@ -41,8 +41,10 @@ typedef struct {
     float fuel_level_pct;
     float lambda;
     float lambda_target;
+    float speed_kph;
     bool temperatures_valid;
     bool boost_valid;
+    bool speed_valid;
     bool lambda_valid;
     bool lambda_target_valid;
     uint16_t engine_rpm;
@@ -51,6 +53,13 @@ typedef struct {
     bool gear_valid;
     float boost_psi;
 } gauge_data_t;
+
+typedef enum {
+    ACCEL_TIMER_WAITING_FOR_STOP,
+    ACCEL_TIMER_READY,
+    ACCEL_TIMER_RUNNING,
+    ACCEL_TIMER_COMPLETE
+} accel_timer_state_t;
 
 typedef struct __attribute__((packed)) {
     uint16_t oil_temp;
@@ -75,6 +84,15 @@ static bool temperature_peaks_valid;
 static float session_peak_boost_psi;
 static float session_peak_coolant_c;
 static float session_peak_oil_c;
+static accel_timer_state_t accel_timer_state = ACCEL_TIMER_WAITING_FOR_STOP;
+static bool accel_timer_armed;
+static bool acceleration_speed_lost;
+static int64_t accel_timer_start_us;
+static int64_t accel_timer_elapsed_us;
+static bool diagnostics_page_was_active;
+static uint32_t diagnostics_generation = UINT32_MAX;
+static can_dtc_snapshot_t diagnostics_snapshot;
+static char diagnostics_text[4096];
 
 static bool valid_rpm_limit(uint16_t rpm)
 {
@@ -204,6 +222,218 @@ static void update_alert_color(lv_obj_t *label, bool flash_red, bool *is_red)
                                 flash_red ? lv_color_hex(0xF20D18) : lv_color_white(),
                                 LV_PART_MAIN);
     *is_red = flash_red;
+}
+
+static void update_acceleration_timer(void)
+{
+    const int64_t now_us = esp_timer_get_time();
+    const bool speed_valid = g_gauge_data.speed_valid;
+    const float speed_kph = g_gauge_data.speed_kph;
+
+    if (!speed_valid) {
+        if (accel_timer_state == ACCEL_TIMER_RUNNING) {
+            accel_timer_state = ACCEL_TIMER_WAITING_FOR_STOP;
+            accel_timer_armed = false;
+            accel_timer_elapsed_us = 0;
+            acceleration_speed_lost = true;
+        } else if (accel_timer_state != ACCEL_TIMER_COMPLETE) {
+            accel_timer_state = ACCEL_TIMER_WAITING_FOR_STOP;
+            accel_timer_armed = false;
+        }
+    } else if (accel_timer_state == ACCEL_TIMER_WAITING_FOR_STOP) {
+        acceleration_speed_lost = false;
+        if (speed_kph < 1.0f) {
+            accel_timer_state = ACCEL_TIMER_READY;
+            accel_timer_armed = true;
+        }
+    } else if (accel_timer_state == ACCEL_TIMER_READY) {
+        acceleration_speed_lost = false;
+        if (accel_timer_armed && speed_kph >= 1.0f) {
+            accel_timer_start_us = now_us;
+            accel_timer_state = ACCEL_TIMER_RUNNING;
+            accel_timer_armed = false;
+        }
+    } else if (accel_timer_state == ACCEL_TIMER_RUNNING) {
+        acceleration_speed_lost = false;
+        if (speed_kph >= 100.0f) {
+            accel_timer_elapsed_us = now_us - accel_timer_start_us;
+            accel_timer_state = ACCEL_TIMER_COMPLETE;
+        } else if (speed_kph < 1.0f) {
+            accel_timer_state = ACCEL_TIMER_READY;
+            accel_timer_armed = true;
+            accel_timer_elapsed_us = 0;
+        }
+    } else if (accel_timer_state == ACCEL_TIMER_COMPLETE) {
+        acceleration_speed_lost = false;
+        if (speed_kph < 1.0f) {
+            accel_timer_armed = true;
+        } else if (accel_timer_armed) {
+            accel_timer_start_us = now_us;
+            accel_timer_state = ACCEL_TIMER_RUNNING;
+            accel_timer_armed = false;
+        }
+    }
+
+    char elapsed_text[16] = "--.--";
+    char status_text[32];
+    char speed_text[32];
+
+    if (speed_valid) {
+        snprintf(speed_text, sizeof(speed_text), "SPEED %.1f KM/H", speed_kph);
+    } else {
+        snprintf(speed_text, sizeof(speed_text), "SPEED --.- KM/H");
+    }
+
+    switch (accel_timer_state) {
+        case ACCEL_TIMER_WAITING_FOR_STOP:
+            snprintf(status_text, sizeof(status_text),
+                     speed_valid ? "STOP TO ARM" : "WAITING FOR SPEED");
+            break;
+        case ACCEL_TIMER_READY:
+            snprintf(status_text, sizeof(status_text), "READY - ACCELERATE");
+            break;
+        case ACCEL_TIMER_RUNNING:
+            accel_timer_elapsed_us = now_us - accel_timer_start_us;
+            snprintf(elapsed_text, sizeof(elapsed_text), "%.2f",
+                     (double)accel_timer_elapsed_us / 1000000.0);
+            snprintf(status_text, sizeof(status_text), "TIMING...");
+            break;
+        case ACCEL_TIMER_COMPLETE:
+            snprintf(elapsed_text, sizeof(elapsed_text), "%.2f",
+                     (double)accel_timer_elapsed_us / 1000000.0);
+            snprintf(status_text, sizeof(status_text),
+                     accel_timer_armed ? "100 KM/H - RE-ARMED" : "100 KM/H - RESULT");
+            break;
+    }
+
+    if (!speed_valid && accel_timer_state != ACCEL_TIMER_COMPLETE) {
+        snprintf(status_text, sizeof(status_text), "%s",
+                 acceleration_speed_lost ? "SPEED SIGNAL LOST" : "WAITING FOR SPEED");
+    }
+
+    ui_set_accel_timer(elapsed_text, status_text, speed_text);
+}
+
+static void append_diagnostics_text(size_t *used, const char *text)
+{
+    if (*used >= sizeof(diagnostics_text) - 1) {
+        return;
+    }
+
+    int written = snprintf(diagnostics_text + *used,
+                           sizeof(diagnostics_text) - *used, "%s", text);
+    if (written > 0) {
+        size_t remaining = sizeof(diagnostics_text) - *used;
+        *used += (size_t)written < remaining ? (size_t)written : remaining - 1;
+    }
+}
+
+static void format_dtc_code(uint32_t code, uint8_t code_width, uint8_t status,
+                            char *text, size_t text_size)
+{
+    if (code_width == 3) {
+        snprintf(text, text_size, "%06lX  ST:%02X\n",
+                 (unsigned long)(code & 0xFFFFFFU), (unsigned)status);
+        return;
+    }
+
+    static const char prefixes[] = {'P', 'C', 'B', 'U'};
+    uint8_t first = (uint8_t)(code >> 8);
+    uint8_t second = (uint8_t)code;
+    snprintf(text, text_size, "%c%u%X%X%X\n",
+             prefixes[(first >> 6) & 0x03U],
+             (unsigned)((first >> 4) & 0x03U),
+             (unsigned)(first & 0x0FU),
+             (unsigned)(second >> 4),
+             (unsigned)(second & 0x0FU));
+}
+
+static void update_diagnostics_text(const can_dtc_snapshot_t *snapshot)
+{
+    static const char *const headings[CAN_DTC_CATEGORY_COUNT] = {
+        "STORED CODES (MODE 03)\n",
+        "PENDING CODES (MODE 07)\n",
+        "PERMANENT CODES (MODE 0A)\n",
+        "UDS CODES (STATUS MASK FF)\n"
+    };
+    size_t used = 0;
+    diagnostics_text[0] = '\0';
+
+    append_diagnostics_text(&used, snapshot->scanning ? "SCANNING ECU...\n\n"
+                                                      : "ENGINE ECU - READ ONLY\n\n");
+
+    for (size_t category_index = 0;
+         category_index < CAN_DTC_CATEGORY_COUNT;
+         category_index++) {
+        const can_dtc_category_t *category =
+            &snapshot->categories[category_index];
+        append_diagnostics_text(&used, headings[category_index]);
+
+        switch (category->status) {
+            case CAN_DTC_NOT_SCANNED:
+                append_diagnostics_text(&used, "Waiting to scan\n\n");
+                break;
+            case CAN_DTC_SCANNING:
+                append_diagnostics_text(&used, "Reading ECU...\n\n");
+                break;
+            case CAN_DTC_COMPLETE:
+                if (category->count == 0) {
+                    append_diagnostics_text(&used, "No codes\n");
+                } else {
+                    for (uint8_t code_index = 0; code_index < category->count;
+                         code_index++) {
+                        char code_text[20];
+                        format_dtc_code(category->codes[code_index],
+                                        category->code_width,
+                                        category->status_bytes[code_index],
+                                        code_text, sizeof(code_text));
+                        append_diagnostics_text(&used, code_text);
+                    }
+                }
+                if (category->truncated) {
+                    append_diagnostics_text(&used, "List truncated\n");
+                }
+                append_diagnostics_text(&used, "\n");
+                break;
+            case CAN_DTC_NO_RESPONSE:
+                append_diagnostics_text(&used, "No ECU response\n\n");
+                break;
+            case CAN_DTC_UNSUPPORTED:
+                append_diagnostics_text(&used, "Not supported by ECU\n\n");
+                break;
+            case CAN_DTC_INVALID_RESPONSE:
+                append_diagnostics_text(&used, "Invalid ECU response\n\n");
+                break;
+        }
+    }
+
+    ui_set_diagnostics_text(diagnostics_text);
+}
+
+static void update_diagnostics_page(void)
+{
+    bool page_active = ui_is_diagnostics_page_active();
+    if (!page_active) {
+        diagnostics_page_was_active = false;
+        return;
+    }
+
+    if (!diagnostics_page_was_active) {
+        diagnostics_page_was_active = true;
+        canbus_request_dtc_scan();
+    }
+
+    canbus_get_dtc_snapshot(&diagnostics_snapshot);
+    if (diagnostics_snapshot.generation != diagnostics_generation) {
+        diagnostics_generation = diagnostics_snapshot.generation;
+        update_diagnostics_text(&diagnostics_snapshot);
+    }
+}
+
+static void diagnostics_scan_button_event(lv_event_t *event)
+{
+    (void)event;
+    canbus_request_dtc_scan();
 }
 
 static void gauge_timer(lv_timer_t *timer)
@@ -363,6 +593,9 @@ static void gauge_timer(lv_timer_t *timer)
     bool lean_under_boost = g_gauge_data.lambda_valid && g_gauge_data.boost_psi > 7.0f &&
                             g_gauge_data.lambda > (13.0f / 14.7f);
     update_alert_color(ui_label_mixture_value, lean_under_boost && flash_on, &lambda_is_red);
+
+    update_acceleration_timer();
+    update_diagnostics_page();
 }
 
 static uint16_t crc16_ccitt(const uint8_t *data, uint16_t len)
@@ -420,7 +653,10 @@ static void can_mapping_task(void *arg)
             int64_t elapsed_ms = now_ms - last_odo_ms;
             last_odo_ms = now_ms;
 
-            fractional_meters += can_data.speed_kph * ((float)elapsed_ms / 3600.0f);
+            if (can_data.speed_valid) {
+                fractional_meters += can_data.speed_kph *
+                                     ((float)elapsed_ms / 3600.0f);
+            }
             uint32_t whole_meters = (uint32_t)fractional_meters;
             if (whole_meters > 0) {
                 odometer_add_meters(whole_meters);
@@ -430,8 +666,10 @@ static void can_mapping_task(void *arg)
 
         g_gauge_data.water_temp_f = can_data.coolant_temp_f;
         g_gauge_data.oil_temp_f = can_data.oil_temp_f;
+        g_gauge_data.speed_kph = can_data.speed_kph;
         g_gauge_data.boost_psi = can_data.boost_psi;
         g_gauge_data.boost_valid = can_data.boost_valid;
+        g_gauge_data.speed_valid = can_data.speed_valid;
         g_gauge_data.lambda = can_data.lambda;
         g_gauge_data.lambda_target = can_data.lambda_target;
         g_gauge_data.temperatures_valid = can_data.temperatures_valid;
@@ -494,6 +732,8 @@ void cluster_app_start(void)
                         LV_EVENT_LONG_PRESSED, NULL);
     lv_obj_add_event_cb(ui_temperature_page, temperature_peak_long_press_event,
                         LV_EVENT_LONG_PRESSED, NULL);
+    lv_obj_add_event_cb(ui_diagnostics_scan_button, diagnostics_scan_button_event,
+                        LV_EVENT_CLICKED, NULL);
     lv_timer_create(gauge_timer, GAUGE_UI_UPDATE_PERIOD_MS, NULL);
 
     uart_init(UART_PORT, UART_TX_PIN, UART_PIN_NO_CHANGE, UART_TX_BUF_SIZE, UART_BAUD_RATE);
