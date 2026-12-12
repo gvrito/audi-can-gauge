@@ -220,9 +220,11 @@ static void gauge_timer(lv_timer_t *timer)
     update_value_label(ui_label_boost_value, value);
 
     // A missing engine-speed response renders as zero RPM, as before.
-    uint16_t displayed_rpm = g_gauge_data.engine_rpm_valid ? g_gauge_data.engine_rpm : 0;
-    uint8_t displayed_gear = g_gauge_data.gear;
-    bool displayed_gear_valid = g_gauge_data.gear_valid;
+    uint16_t displayed_rpm = g_gauge_data.can_engine_rpm_valid
+                                 ? g_gauge_data.can_engine_rpm
+                                 : 0;
+    uint8_t displayed_gear = g_gauge_data.can_gear;
+    bool displayed_gear_valid = g_gauge_data.can_gear_valid;
 
     int32_t engine_rpm = displayed_rpm;
     // Keep the arc within the UI's configured 0-7000 RPM scale.

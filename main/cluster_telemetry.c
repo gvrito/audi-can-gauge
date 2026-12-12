@@ -95,10 +95,14 @@ static void copy_can_signals_to_gauge_data(void)
     g_gauge_data.temperatures_valid = can_data.temperatures_valid;
     g_gauge_data.lambda_valid = can_data.lambda_valid;
     g_gauge_data.lambda_target_valid = can_data.lambda_target_valid;
-    g_gauge_data.engine_rpm = can_data.engine_rpm;
-    g_gauge_data.gear = can_data.gear;
-    g_gauge_data.engine_rpm_valid = can_data.engine_rpm_valid;
-    g_gauge_data.gear_valid = can_data.gear_valid;
+    g_gauge_data.mode22_engine_rpm = can_data.mode22_engine_rpm;
+    g_gauge_data.mode22_gear = can_data.mode22_gear;
+    g_gauge_data.mode22_engine_rpm_valid = can_data.mode22_engine_rpm_valid;
+    g_gauge_data.mode22_gear_valid = can_data.mode22_gear_valid;
+    g_gauge_data.can_engine_rpm = can_data.can_engine_rpm;
+    g_gauge_data.can_gear = can_data.can_gear;
+    g_gauge_data.can_engine_rpm_valid = can_data.can_engine_rpm_valid;
+    g_gauge_data.can_gear_valid = can_data.can_gear_valid;
 }
 
 static void add_distance_from_speed(int64_t elapsed_ms, float *fractional_meters)

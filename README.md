@@ -24,8 +24,7 @@ A compact, swipeable gauge cluster for a **466 x 466, 1.43-inch AMOLED**. It com
 - Double-tap the boost page to switch its lower readout between gasoline-equivalent AFR and lambda.
 - Startup screen with the supplied Audi-rings image, followed by a fade to the gauges.
 - VW MLB CAN decoding for vehicle speed, charge pressure, and temperatures.
-- Measured and target lambda values queried from the engine ECU using Mode 22 diagnostics.
-- Engine speed and gear queried from Mode 22 for the left-hand tachometer/gear page.
+- Engine speed, gear, and measured/target lambda queried from the engine ECU using Mode 22 diagnostics.
 - Redline arc and flashing red screen background at **6000 RPM**.
 - Flashing warnings:
   - Oil temperature above **130 °C**.
@@ -47,7 +46,7 @@ GPS and GPS-dependent lap timing are not included.
 | Utility page | **0–100 km/h** | Arms below **1 km/h**, starts when speed reaches **1 km/h**, and finishes at **100 km/h**; requires a valid CAN speed signal |
 | Utility page | **Diagnostics** | Reads engine ECU stored, pending, permanent, and UDS fault codes; it does not clear codes |
 
-For a display-only tachometer test, long-press the RPM/gear page to simulate a 1–2–3 pull. It holds in third gear until you long-press again; simulated values do not affect CAN data or UART output.
+For a display-only tachometer test, long-press the RPM/gear page to simulate a 1–2–3 pull. It holds in third gear until you long-press again; simulated values do not affect vehicle data or UART output.
 
 The acceleration timer starts automatically after the vehicle stops and begins moving. The diagnostics page scans when opened; its scan button can request another read.
 
@@ -66,6 +65,8 @@ The decoder currently handles these standard 8-byte frames:
 | CAN ID | Signal | Conversion and use |
 |---|---|---|
 | `0x100` (`ESP_01`) | Vehicle speed, bits 32-47 | `raw * 0.01 km/h`; used for odometer accumulation |
+| `0x104` (`Motor_02`) | CAN gear, bits 49-52 | `0` is neutral; `1-6` are forward gears; retained separately for testing |
+| `0x105` (`Motor_03`) | CAN engine speed, bits 16-31 | `raw * 0.25 RPM`; retained separately for testing when the quality bit at bit 15 is clear |
 | `0x107` (`Motor_04`) | Charge pressure, bits 39-47 | `raw * 0.01 bar`; subtracts a nominal 1 bar, then converts to PSI |
 | `0x640` (`Motor_07`) | Oil temperature, bits 16-23 | `raw - 60 °C`; converted to °F internally and shown in °C |
 | `0x640` (`Motor_07`) | Coolant temperature, bits 24-31 | `raw * 0.75 - 48 °C`; converted to °F for the UART payload |
@@ -74,16 +75,20 @@ The original [VW MLB signal database](main/canbus/protocols/vw_mlb.json) remains
 
 ### Lambda and target lambda
 
-The supplied Mode 22 parameter set defines:
+The supplied Simos 18-family Mode 22 parameter set defines:
 
 | Signal | Mode 22 DID | Conversion |
 |---|---:|---|
-| Measured lambda | `0x10C0` | unsigned 16-bit value / 1024 |
-| Target lambda | `0xF444` | unsigned 16-bit value / 32768 |
 | Engine speed | `0xF40C` | unsigned 16-bit value / 4 (RPM) |
 | Gear | `0x210F` | unsigned 16-bit value, expected range 0–6 |
+| Measured lambda | `0x10C0` | unsigned 16-bit value / 1024 |
+| Target lambda | `0xF444` | unsigned 16-bit value / 32768 |
 
-The firmware sends read-only UDS ReadDataByIdentifier requests (`0x22`) to engine ECU CAN ID `0x7E0` and expects replies from `0x7E8`. It cycles through the four DIDs; each can update up to approximately 2.5 times per second when the ECU responds. The CAN IDs come from the existing VW_Flash logger setup and have not been verified on the specific vehicle. The firmware accepts the expected single-frame response format and marks values unavailable when responses stop for more than one second. Missing replies and ECU negative responses are reported in the log.
+The firmware sends read-only UDS ReadDataByIdentifier requests (`0x22`) to engine ECU CAN ID `0x7E0` and accepts replies from `0x7E8` through `0x7EF`. It polls the four DIDs in turn, marks readings unavailable when responses stop for more than six seconds, and logs missing or negative responses. The gauge displays RPM and gear from CAN by default; Mode 22 RPM and gear are retained in separate fields for testing.
+
+These four DIDs and their scaling come from a [Simos 18 parameter set](https://github.com/mxmrsn/vw-can-sniffer/blob/main/tools/vwdiag/data/simos18_parameters_22.csv), matching this vehicle's Simos 18 ECU. They are ECU-specific, not a platform-wide MQB/MLB specification, so verify responses against the installed ECU software. The engine diagnostic address pair `0x7E0`/`0x7E8` is also used in a [VW diagnostic address reference](https://github.com/mxmrsn/vw-can-sniffer/blob/main/tools/vwdiag/vw.py). The `0x22` request and `0x62` positive-response framing follows [UDS/ISO-TP](https://www.csselectronics.com/pages/uds-protocol-tutorial-unified-diagnostic-services).
+
+CAN is configured for active operation so ECU requests and DTC scans can run. ECU requests are single-shot; if the CAN transmit-error counter reaches 64, diagnostic transmissions are paused for the remainder of the session to protect broadcast gauge reception.
 
 The existing boost warning is retained as a lambda threshold of **0.884** with boost above **7 PSI**, equivalent to AFR 13.0 assuming gasoline stoichiometry of 14.7:1. The screen can display either lambda directly or gasoline-equivalent AFR; the existing UART packet format has no target-lambda field.
 
@@ -149,7 +154,8 @@ The project uses a custom partition table with a 3 MB factory application partit
 ## Notes and limitations
 
 - Charge pressure is treated as absolute pressure and converted to gauge PSI by subtracting a fixed **1 bar**. This is a nominal atmospheric reference, not a live barometric correction; verify the reading against the vehicle.
-- Lambda values require the engine ECU to support the listed Mode 22 identifiers and the configured diagnostic CAN addressing.
+- Engine speed, gear, and lambda values require the engine ECU to support Mode 22 DIDs `0xF40C`, `0x210F`, `0x10C0`, and `0xF444`.
 - Oil pressure, fuel pressure, fuel level, and lap timing are not shown on the current pages.
 - Odometer distance is accumulated and persisted in NVS but is not displayed on these pages.
+- ECU diagnostic requests use single-shot CAN transmissions; vehicle ECU responses and DTC scans still need to be verified on the actual vehicle.
 - The project has been build-verified, but CAN values, touch behavior, and sensor calibration should be checked on the actual vehicle and display hardware.
