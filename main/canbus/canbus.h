@@ -30,6 +30,7 @@ typedef struct {
 /* A consistent copy of all DTC categories for the display to render. */
 typedef struct {
     bool scanning;
+    bool unavailable;
     uint32_t generation;
     can_dtc_category_t categories[CAN_DTC_CATEGORY_COUNT];
 } can_dtc_snapshot_t;
@@ -64,7 +65,7 @@ void canbus_task(void *arg);
 void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length);
 
 /* Request a read-only scan; repeat requests are ignored while one is active. */
-void canbus_request_dtc_scan(void);
+bool canbus_request_dtc_scan(void);
 void canbus_get_dtc_snapshot(can_dtc_snapshot_t *snapshot);
 
 #endif

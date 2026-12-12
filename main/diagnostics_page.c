@@ -65,6 +65,14 @@ static void format_diagnostics(const can_dtc_snapshot_t *snapshot)
     append_text(&used, snapshot->scanning ? "SCANNING ECU...\n\n"
                                           : "ENGINE ECU - READ ONLY\n\n");
 
+    if (snapshot->unavailable) {
+        append_text(&used, "ECU SCAN UNAVAILABLE\n\n");
+        append_text(&used, "CAN is listen-only. Active CAN requests are required "
+                           "to read fault codes.\n");
+        ui_set_diagnostics_text(diagnostics_text);
+        return;
+    }
+
     // The headings use the same order as the scanner's four result categories.
     for (size_t category_index = 0;
          category_index < CAN_DTC_CATEGORY_COUNT;
@@ -118,6 +126,9 @@ static void scan_button_event(lv_event_t *event)
 {
     (void)event;
     canbus_request_dtc_scan();
+    canbus_get_dtc_snapshot(&latest_snapshot);
+    displayed_generation = latest_snapshot.generation;
+    format_diagnostics(&latest_snapshot);
 }
 
 void diagnostics_page_bind_events(void)
@@ -128,13 +139,11 @@ void diagnostics_page_bind_events(void)
 
 void diagnostics_page_update(void)
 {
-    if (!ui_is_diagnostics_page_active()) {
+    bool page_active = ui_is_diagnostics_page_active();
+    if (!page_active) {
         // Leaving and reopening the page should trigger a new scan.
         page_was_active = false;
-        return;
-    }
-
-    if (!page_was_active) {
+    } else if (!page_was_active) {
         page_was_active = true;
         // Opening the page starts a fresh read-only scan.
         canbus_request_dtc_scan();

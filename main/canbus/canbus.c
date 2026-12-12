@@ -12,6 +12,8 @@
 static const char *TAG = "CANBUS";
 static int64_t temperatures_last_update_us;
 static int64_t speed_last_update_us;
+static int64_t engine_rpm_last_update_us;
+static int64_t gear_last_update_us;
 static portMUX_TYPE dtc_mux = portMUX_INITIALIZER_UNLOCKED;
 static can_dtc_snapshot_t dtc_snapshot;
 static bool dtc_scan_request_pending;
@@ -26,24 +28,29 @@ static const int can_bitrates[] = {
 #define CAN_TX GPIO_NUM_43
 #define CAN_RX GPIO_NUM_44
 #define CAN_ID_SPEED 0x100
+#define CAN_ID_GEAR 0x104
+#define CAN_ID_ENGINE_SPEED 0x105
 #define CAN_ID_BOOST 0x107
 #define CAN_ID_TEMPERATURES 0x640
 
-// Standard diagnostic request and response IDs for the engine ECU.
+// Standard diagnostic request IDs and the normal 11-bit ECU response range.
 #define ENGINE_ECU_REQUEST_ID 0x7E0
+#define OBD_FUNCTIONAL_REQUEST_ID 0x7DF
 #define ENGINE_ECU_RESPONSE_ID 0x7E8
+#define ENGINE_ECU_RESPONSE_LAST_ID 0x7EF
 
-// Mode 22 (ReadDataByIdentifier) parameters supported by this cluster.
-#define MODE22_ENGINE_SPEED_DID 0xF40C
-#define MODE22_GEAR_DID 0x210F
-#define MODE22_LAMBDA_DID 0x10C0
-#define MODE22_LAMBDA_TARGET_DID 0xF444
+#define OBD_PID_MEASURED_LAMBDA 0x24
+#define OBD_PID_TARGET_LAMBDA 0x44
 
 // All timeouts and query intervals below are measured in microseconds.
-#define MODE22_QUERY_INTERVAL_US 100000
-#define MODE22_RESPONSE_TIMEOUT_US 300000
-#define MODE22_DATA_TIMEOUT_US 1000000
+#define OBD_QUERY_INTERVAL_US 100000
+#define OBD_RESPONSE_TIMEOUT_US 300000
+#define OBD_DATA_TIMEOUT_US 1000000
 #define CAN_SIGNAL_DATA_TIMEOUT_US 1000000
+#define CAN_DIAGNOSTICS_INTERVAL_US 5000000
+#define CAN_PASSIVE_DIAGNOSTIC 0
+#define CAN_DIAGNOSTIC_SAMPLE_COUNT 8
+#define CAN_TX_ERROR_PAUSE_THRESHOLD 64
 #define OBD_DTC_BUFFER_SIZE 512
 #define OBD_DTC_CATEGORY_COUNT 3
 // The fourth displayed category is the separate UDS fault-code request.
@@ -90,6 +97,32 @@ void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
             can_data.speed_valid = true;
             break;
 
+        case CAN_ID_GEAR: {
+            uint32_t gear = read_little_endian_signal(data, 49, 4);
+            if (gear <= 6U) {
+                can_data.gear = (uint8_t)gear;
+                gear_last_update_us = esp_timer_get_time();
+                can_data.gear_valid = true;
+            } else {
+                can_data.gear_valid = false;
+            }
+            break;
+        }
+
+        case CAN_ID_ENGINE_SPEED: {
+            bool rpm_valid = read_little_endian_signal(data, 15, 1) == 0;
+            uint32_t raw_rpm = read_little_endian_signal(data, 16, 16);
+            float rpm = raw_rpm * 0.25f;
+            if (rpm_valid && rpm <= 10000.0f) {
+                can_data.engine_rpm = (uint16_t)(rpm + 0.5f);
+                engine_rpm_last_update_us = esp_timer_get_time();
+                can_data.engine_rpm_valid = true;
+            } else {
+                can_data.engine_rpm_valid = false;
+            }
+            break;
+        }
+
         case CAN_ID_BOOST: // Motor_04: bits 39-47, hundredths of a bar
             // The CAN value is hundredths of a bar before PSI conversion.
             can_data.boost_psi = (
@@ -101,10 +134,20 @@ void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
 
         case CAN_ID_TEMPERATURES: { // Motor_07: oil and coolant temperatures
             // Oil is byte 2 minus 60 C; coolant is byte 3 times 0.75 minus 48 C.
-            int32_t oil_temp_c =
-                (int32_t)read_little_endian_signal(data, 16, 8) - 60;
+            uint32_t oil_temp_raw = read_little_endian_signal(data, 16, 8);
             uint32_t coolant_temp_raw =
                 read_little_endian_signal(data, 24, 8);
+            bool oil_temp_valid =
+                read_little_endian_signal(data, 1, 1) == 0 && oil_temp_raw < 253;
+            bool coolant_temp_valid =
+                read_little_endian_signal(data, 2, 1) == 0 && coolant_temp_raw < 254;
+
+            if (!oil_temp_valid || !coolant_temp_valid) {
+                can_data.temperatures_valid = false;
+                break;
+            }
+
+            int32_t oil_temp_c = (int32_t)oil_temp_raw - 60;
             can_data.oil_temp_f = oil_temp_c * 1.8f + 32.0f;
             can_data.coolant_temp_f = (coolant_temp_raw * 0.75f - 48.0f) * 1.8f + 32.0f;
             temperatures_last_update_us = esp_timer_get_time();
@@ -114,83 +157,89 @@ void process_can_frame(uint32_t id, const uint8_t *data, uint8_t data_length)
     }
 }
 
-static bool process_mode22_response(const twai_message_t *message, uint16_t expected_did)
+static bool is_engine_ecu_response_id(uint32_t identifier)
 {
-    // A positive Mode 22 reply is 0x62, then the echoed DID and two data bytes.
-    // Reject unrelated or malformed frames before interpreting their payload.
-    if (message->identifier != ENGINE_ECU_RESPONSE_ID || message->extd || message->rtr ||
-        message->data_length_code < 7 || (message->data[0] & 0xF0U) != 0 ||
-        (message->data[0] & 0x0FU) < 5 || message->data[1] != 0x62 ||
-        (((uint16_t)message->data[2] << 8) | message->data[3]) != expected_did) {
+    return identifier >= ENGINE_ECU_RESPONSE_ID &&
+           identifier <= ENGINE_ECU_RESPONSE_LAST_ID;
+}
+
+static bool process_obd_pid_response(const twai_message_t *message, uint8_t expected_pid)
+{
+    uint8_t expected_payload_length =
+        expected_pid == OBD_PID_MEASURED_LAMBDA ? 6 : 4;
+    if (!is_engine_ecu_response_id(message->identifier) || message->extd ||
+        message->rtr || message->data_length_code < expected_payload_length + 1 ||
+        (message->data[0] & 0xF0U) != 0 ||
+        (message->data[0] & 0x0FU) < expected_payload_length ||
+        message->data[1] != 0x41 || message->data[2] != expected_pid) {
         return false;
     }
 
-    uint16_t raw = ((uint16_t)message->data[4] << 8) | message->data[5];
-    switch (expected_did) {
-        case MODE22_ENGINE_SPEED_DID: {
-            // The ECU reports RPM in quarter-RPM units.
-            uint32_t rpm = raw / 4U;
-            if (rpm > 10000U) {
-                ESP_LOGW(TAG, "Ignoring out-of-range engine speed: %lu rpm",
-                         (unsigned long)rpm);
-                return false;
-            }
-            can_data.engine_rpm = (uint16_t)rpm;
-            can_data.engine_rpm_valid = true;
-            break;
-        }
+    uint16_t raw = ((uint16_t)message->data[3] << 8) | message->data[4];
+    float lambda = (float)raw / 32768.0f;
+    if (lambda <= 0.0f || lambda > 2.0f) {
+        ESP_LOGW(TAG, "Ignoring out-of-range OBD PID 0x%02X value: %.3f",
+                 expected_pid, lambda);
+        return false;
+    }
 
-        case MODE22_GEAR_DID:
-            // Valid gear values are neutral/reverse through sixth gear (0-6).
-            if (raw > 6U) {
-                ESP_LOGW(TAG, "Ignoring out-of-range gear value: %u", (unsigned)raw);
-                return false;
-            }
-            can_data.gear = (uint8_t)raw;
-            can_data.gear_valid = true;
-            break;
+    if (expected_pid == OBD_PID_MEASURED_LAMBDA) {
+        can_data.lambda = lambda;
+        can_data.lambda_valid = true;
+    } else if (expected_pid == OBD_PID_TARGET_LAMBDA) {
+        can_data.lambda_target = lambda;
+        can_data.lambda_target_valid = true;
+    } else {
+        return false;
+    }
 
-        case MODE22_LAMBDA_DID: {
-            // Measured lambda uses 1/1024 units.
-            float lambda = (float)raw / 1024.0f;
-            if (lambda <= 0.0f || lambda > 2.0f) {
-                ESP_LOGW(TAG, "Ignoring out-of-range Mode 22 value for DID 0x%04X: %.3f",
-                         expected_did, lambda);
-                return false;
-            }
-            can_data.lambda = lambda;
-            can_data.lambda_valid = true;
-            break;
-        }
+    return true;
+}
 
-        case MODE22_LAMBDA_TARGET_DID: {
-            // Target lambda uses 1/32768 units.
-            float lambda_target = (float)raw / 32768.0f;
-            if (lambda_target <= 0.0f || lambda_target > 2.0f) {
-                ESP_LOGW(TAG, "Ignoring out-of-range Mode 22 value for DID 0x%04X: %.3f",
-                         expected_did, lambda_target);
-                return false;
-            }
-            can_data.lambda_target = lambda_target;
-            can_data.lambda_target_valid = true;
-            break;
-        }
-
-        default:
+static bool is_obd_negative_response(const twai_message_t *message, uint8_t service)
+{
+    if (!is_engine_ecu_response_id(message->identifier) || message->extd ||
+        message->rtr || message->data_length_code < 4 ||
+        (message->data[0] & 0xF0U) != 0 ||
+        (message->data[0] & 0x0FU) < 3 || message->data[1] != 0x7F ||
+        message->data[2] != service) {
             return false;
     }
 
     return true;
 }
 
-void canbus_request_dtc_scan(void)
+bool canbus_request_dtc_scan(void)
 {
+#if CAN_PASSIVE_DIAGNOSTIC
     portENTER_CRITICAL(&dtc_mux);
-    // Ignore repeat requests while a scan is already running.
     if (!dtc_snapshot.scanning) {
-        dtc_scan_request_pending = true;
+        memset(&dtc_snapshot, 0, sizeof(dtc_snapshot));
+        dtc_snapshot.unavailable = true;
+        dtc_snapshot.generation++;
     }
     portEXIT_CRITICAL(&dtc_mux);
+    return false;
+#else
+    bool queued = false;
+    portENTER_CRITICAL(&dtc_mux);
+    // Ignore repeat requests while a scan is already running.
+    if (!dtc_snapshot.scanning && !dtc_scan_request_pending) {
+        memset(&dtc_snapshot, 0, sizeof(dtc_snapshot));
+        dtc_snapshot.scanning = true;
+        dtc_snapshot.categories[0].status = CAN_DTC_SCANNING;
+        dtc_snapshot.generation++;
+        dtc_scan_request_pending = true;
+        queued = true;
+    }
+    portEXIT_CRITICAL(&dtc_mux);
+    if (queued) {
+        ESP_LOGI(TAG, "DTC scan request queued");
+    } else {
+        ESP_LOGI(TAG, "DTC scan request ignored; scan already running");
+    }
+    return queued;
+#endif
 }
 
 void canbus_get_dtc_snapshot(can_dtc_snapshot_t *snapshot)
@@ -238,16 +287,14 @@ static bool take_dtc_scan_request(void)
 {
     bool requested = false;
     portENTER_CRITICAL(&dtc_mux);
-    if (dtc_scan_request_pending && !dtc_snapshot.scanning) {
+    if (dtc_scan_request_pending) {
         dtc_scan_request_pending = false;
-        // Start a clean result set so old codes are not shown as new results.
-        memset(&dtc_snapshot, 0, sizeof(dtc_snapshot));
-        dtc_snapshot.scanning = true;
-        dtc_snapshot.categories[0].status = CAN_DTC_SCANNING;
-        dtc_snapshot.generation++;
         requested = true;
     }
     portEXIT_CRITICAL(&dtc_mux);
+    if (requested) {
+        ESP_LOGI(TAG, "Starting DTC scan");
+    }
     return requested;
 }
 
@@ -348,11 +395,34 @@ static void finish_dtc_scan(bool *scan_active, size_t *category_index)
     portEXIT_CRITICAL(&dtc_mux);
 }
 
+static void stop_dtc_scan_without_tx(size_t first_category)
+{
+    portENTER_CRITICAL(&dtc_mux);
+    for (size_t index = first_category; index < CAN_DTC_CATEGORY_COUNT; index++) {
+        dtc_snapshot.categories[index].status = CAN_DTC_NO_RESPONSE;
+    }
+    dtc_snapshot.scanning = false;
+    dtc_snapshot.generation++;
+    portEXIT_CRITICAL(&dtc_mux);
+}
+
+static bool can_diagnostic_tx_allowed(twai_status_info_t *status)
+{
+    esp_err_t result = twai_get_status_info(status);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot check CAN transmit status: %s", esp_err_to_name(result));
+        return false;
+    }
+
+    return status->state == TWAI_STATE_RUNNING &&
+           status->tx_error_counter < CAN_TX_ERROR_PAUSE_THRESHOLD;
+}
+
 static obd_dtc_frame_result_t receive_obd_dtc_frame(
     const twai_message_t *message, uint16_t expected_mode, bool uds_request,
     obd_dtc_rx_t *rx)
 {
-    if (message->identifier != ENGINE_ECU_RESPONSE_ID || message->extd ||
+    if (!is_engine_ecu_response_id(message->identifier) || message->extd ||
         message->rtr || message->data_length_code == 0) {
         return OBD_DTC_FRAME_IGNORED;
     }
@@ -410,9 +480,15 @@ static obd_dtc_frame_result_t receive_obd_dtc_frame(
 
         // ISO-TP flow control tells the ECU it may continue sending the response.
         twai_message_t flow_control = {0};
-        flow_control.identifier = ENGINE_ECU_REQUEST_ID;
+        flow_control.identifier = message->identifier - 8U;
+        flow_control.ss = 1;
         flow_control.data_length_code = 8;
         flow_control.data[0] = 0x30;
+        twai_status_info_t tx_status = {0};
+        if (!can_diagnostic_tx_allowed(&tx_status)) {
+            rx->multi_frame = false;
+            return OBD_DTC_FRAME_IGNORED;
+        }
         if (twai_transmit(&flow_control, 0) != ESP_OK) {
             rx->multi_frame = false;
             return OBD_DTC_FRAME_IGNORED;
@@ -489,7 +565,7 @@ static twai_timing_config_t get_can_timing_config(int bitrate)
 static int detect_can_bitrate(void)
 {
     twai_general_config_t g_config =
-        TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX, CAN_RX, TWAI_MODE_NORMAL);
+        TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX, CAN_RX, TWAI_MODE_LISTEN_ONLY);
 
     twai_filter_config_t f_config =
         TWAI_FILTER_CONFIG_ACCEPT_ALL();
@@ -515,6 +591,12 @@ static int detect_can_bitrate(void)
         while (timeout--) {
             if (twai_receive(&msg, pdMS_TO_TICKS(10)) == ESP_OK) {
                 if (msg.extd || msg.rtr) {
+                    continue;
+                }
+
+                if (msg.identifier != CAN_ID_SPEED &&
+                    msg.identifier != CAN_ID_BOOST &&
+                    msg.identifier != CAN_ID_TEMPERATURES) {
                     continue;
                 }
 
@@ -547,12 +629,16 @@ static int detect_can_bitrate(void)
 
 void canbus_init(void)
 {
-    // The scan briefly installs each candidate speed, then the driver is
-    // installed again below using the selected speed for normal operation.
+    // Detect the bitrate without transmitting, then use the selected runtime mode.
     int bitrate = detect_can_bitrate();
 
+#if CAN_PASSIVE_DIAGNOSTIC
+    twai_general_config_t g_config =
+        TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX, CAN_RX, TWAI_MODE_LISTEN_ONLY);
+#else
     twai_general_config_t g_config =
         TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX, CAN_RX, TWAI_MODE_NORMAL);
+#endif
 
     twai_timing_config_t t_config = get_can_timing_config(bitrate);
 
@@ -562,6 +648,11 @@ void canbus_init(void)
     ESP_ERROR_CHECK(twai_driver_install(&g_config, &t_config, &f_config));
     ESP_ERROR_CHECK(twai_start());
 
+#if CAN_PASSIVE_DIAGNOSTIC
+    ESP_LOGW(TAG, "Passive CAN diagnostics enabled; ECU polling is disabled");
+#else
+    ESP_LOGI(TAG, "Active CAN mode enabled; ECU polling is enabled");
+#endif
     ESP_LOGI(TAG, "CAN initialized at %d", bitrate);
 }
 
@@ -576,27 +667,24 @@ void canbus_task(void *arg)
     // This task serializes ECU requests so sensor polling and DTC scans never
     // wait for responses to different requests at the same time.
     twai_message_t message;
-    // Poll one identifier at a time; the matching response echoes its DID.
-    const uint16_t dids[] = {
-        MODE22_ENGINE_SPEED_DID,
-        MODE22_GEAR_DID,
-        MODE22_LAMBDA_DID,
-        MODE22_LAMBDA_TARGET_DID
+    // Poll measured and commanded wide-range oxygen-sensor lambda.
+    const uint8_t pids[] = {
+        OBD_PID_MEASURED_LAMBDA,
+        OBD_PID_TARGET_LAMBDA
     };
-    // next_did points to the next query; pending_did identifies the one
-    // currently waiting for an ECU reply.
-    size_t next_did = 0;
-    size_t pending_did_index = 0;
-    uint16_t pending_did = 0;
+    size_t next_pid = 0;
+    size_t pending_pid_index = 0;
+    uint8_t pending_pid = 0;
     bool waiting_for_response = false;
     // Avoid repeating the same missing-response warning every polling cycle.
-    bool timeout_logged[4] = {false, false, false, false};
-    bool negative_response_logged[4] = {false, false, false, false};
+    bool timeout_logged[2] = {false, false};
+    bool negative_response_logged[2] = {false, false};
     // These times schedule ECU requests and expire an unanswered request.
     int64_t next_query_us = 0;
     int64_t response_deadline_us = 0;
     // Fault-code reads temporarily take priority over regular sensor polling.
     bool dtc_scan_active = false;
+    bool diagnostic_tx_paused = false;
     // pending_dtc selects the DTC parser for the current response.
     bool pending_dtc = false;
     bool pending_dtc_uds = false;
@@ -604,25 +692,80 @@ void canbus_task(void *arg)
     uint16_t pending_dtc_mode = 0;
     obd_dtc_rx_t dtc_rx = {0};
     // ECU values are only valid for a short time after their last good reply.
-    int64_t engine_rpm_last_update_us = 0;
-    int64_t gear_last_update_us = 0;
     int64_t lambda_last_update_us = 0;
     int64_t lambda_target_last_update_us = 0;
+    int64_t last_can_diagnostics_us = esp_timer_get_time();
+    uint32_t rx_frames = 0;
+    uint32_t standard_frames = 0;
+    uint32_t extended_frames = 0;
+    uint32_t remote_frames = 0;
+    uint32_t speed_frames = 0;
+    uint32_t gear_frames = 0;
+    uint32_t engine_speed_frames = 0;
+    uint32_t boost_frames = 0;
+    uint32_t temperature_frames = 0;
+    uint32_t ecu_response_frames = 0;
+    struct {
+        uint32_t identifier;
+        uint8_t data_length_code;
+        uint8_t data[8];
+        bool extended;
+        bool remote;
+    } samples[CAN_DIAGNOSTIC_SAMPLE_COUNT] = {0};
+    size_t sample_count = 0;
+    size_t next_sample = 0;
 
     while (true) {
         int64_t now_us = esp_timer_get_time();
         // Consume an arriving CAN frame before scheduling another ECU request.
         if (twai_receive(&message, pdMS_TO_TICKS(10)) == ESP_OK) {
+            samples[next_sample].identifier = message.identifier;
+            samples[next_sample].data_length_code = message.data_length_code;
+            samples[next_sample].extended = message.extd;
+            samples[next_sample].remote = message.rtr;
+            memset(samples[next_sample].data, 0, sizeof(samples[next_sample].data));
+            size_t bytes_to_copy = message.data_length_code;
+            if (bytes_to_copy > sizeof(samples[next_sample].data)) {
+                bytes_to_copy = sizeof(samples[next_sample].data);
+            }
+            memcpy(samples[next_sample].data, message.data, bytes_to_copy);
+            next_sample = (next_sample + 1U) % CAN_DIAGNOSTIC_SAMPLE_COUNT;
+            if (sample_count < CAN_DIAGNOSTIC_SAMPLE_COUNT) {
+                sample_count++;
+            }
+
+            rx_frames++;
+            if (message.extd) {
+                extended_frames++;
+            } else if (message.rtr) {
+                remote_frames++;
+            } else {
+                standard_frames++;
+                if (message.identifier == CAN_ID_SPEED) {
+                    speed_frames++;
+                } else if (message.identifier == CAN_ID_GEAR) {
+                    gear_frames++;
+                } else if (message.identifier == CAN_ID_ENGINE_SPEED) {
+                    engine_speed_frames++;
+                } else if (message.identifier == CAN_ID_BOOST) {
+                    boost_frames++;
+                } else if (message.identifier == CAN_ID_TEMPERATURES) {
+                    temperature_frames++;
+                } else if (is_engine_ecu_response_id(message.identifier)) {
+                    ecu_response_frames++;
+                }
+            }
+
             // DTC responses can span multiple CAN frames, so collect them until
             // the ISO-TP receiver reports completion.
-            if (pending_dtc && message.identifier == ENGINE_ECU_RESPONSE_ID) {
+            if (pending_dtc && is_engine_ecu_response_id(message.identifier)) {
                 obd_dtc_frame_result_t result = receive_obd_dtc_frame(
                     &message, pending_dtc_mode, pending_dtc_uds, &dtc_rx);
                 if (result == OBD_DTC_FRAME_MORE) {
                     // A frame arrived; give the ECU another response interval.
-                    response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+                    response_deadline_us = now_us + OBD_RESPONSE_TIMEOUT_US;
                 } else if (result == OBD_DTC_FRAME_PENDING) {
-                    response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+                    response_deadline_us = now_us + OBD_RESPONSE_TIMEOUT_US;
                 } else if (result == OBD_DTC_FRAME_COMPLETE ||
                            result == OBD_DTC_FRAME_UNSUPPORTED) {
                     if (result == OBD_DTC_FRAME_COMPLETE) {
@@ -644,49 +787,95 @@ void canbus_task(void *arg)
                     pending_dtc = false;
                     waiting_for_response = false;
                     finish_dtc_scan(&dtc_scan_active, &dtc_category_index);
-                    next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                    next_query_us = now_us + OBD_QUERY_INTERVAL_US;
                 }
-            } else if (message.identifier == ENGINE_ECU_RESPONSE_ID &&
-                       process_mode22_response(&message, pending_did)) {
-                // A positive response updates the polled DID and refreshes its timeout.
-                switch (pending_did) {
-                    case MODE22_ENGINE_SPEED_DID:
-                        engine_rpm_last_update_us = now_us;
-                        break;
-                    case MODE22_GEAR_DID:
-                        gear_last_update_us = now_us;
-                        break;
-                    case MODE22_LAMBDA_DID:
-                        lambda_last_update_us = now_us;
-                        break;
-                    case MODE22_LAMBDA_TARGET_DID:
-                        lambda_target_last_update_us = now_us;
-                        break;
+            } else if (is_engine_ecu_response_id(message.identifier) &&
+                       process_obd_pid_response(&message, pending_pid)) {
+                if (pending_pid == OBD_PID_MEASURED_LAMBDA) {
+                    lambda_last_update_us = now_us;
+                } else if (pending_pid == OBD_PID_TARGET_LAMBDA) {
+                    lambda_target_last_update_us = now_us;
                 }
-                timeout_logged[pending_did_index] = false;
-                negative_response_logged[pending_did_index] = false;
+                timeout_logged[pending_pid_index] = false;
+                negative_response_logged[pending_pid_index] = false;
                 waiting_for_response = false;
-                next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                next_query_us = now_us + OBD_QUERY_INTERVAL_US;
             } else if (waiting_for_response &&
-                       message.identifier == ENGINE_ECU_RESPONSE_ID &&
-                       !message.extd && !message.rtr &&
-                       message.data_length_code >= 4 &&
-                       (message.data[0] & 0x0FU) >= 3 &&
-                       message.data[1] == 0x7F && message.data[2] == 0x22) {
-                // A negative response identifies the service it rejected.
-                if (!negative_response_logged[pending_did_index]) {
-                    ESP_LOGW(TAG, "ECU rejected Mode 22 DID 0x%04X (NRC 0x%02X)",
-                             pending_did, message.data[3]);
-                    negative_response_logged[pending_did_index] = true;
+                       is_obd_negative_response(&message, 0x01)) {
+                if (!negative_response_logged[pending_pid_index]) {
+                    ESP_LOGW(TAG, "ECU rejected OBD PID 0x%02X (NRC 0x%02X)",
+                             pending_pid, message.data[3]);
+                    negative_response_logged[pending_pid_index] = true;
                 }
                 waiting_for_response = false;
-                next_query_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
+                next_query_us = now_us + OBD_RESPONSE_TIMEOUT_US;
             } else if (!message.extd && !message.rtr) {
                 process_can_frame(message.identifier, message.data, message.data_length_code);
             }
         }
 
         now_us = esp_timer_get_time();
+        if (now_us - last_can_diagnostics_us >= CAN_DIAGNOSTICS_INTERVAL_US) {
+            twai_status_info_t status = {0};
+            esp_err_t status_result = twai_get_status_info(&status);
+            if (status_result == ESP_OK) {
+                ESP_LOGI(TAG,
+                         "CAN RX/5s total=%lu std=%lu ext=%lu rtr=%lu "
+                         "IDs[100/104/105/107/640/7E8]=%lu/%lu/%lu/%lu/%lu/%lu "
+                         "state=%u tx_err=%u rx_err=%u tx_failed=%lu "
+                         "rx_missed=%lu rx_overrun=%lu",
+                         (unsigned long)rx_frames,
+                         (unsigned long)standard_frames,
+                         (unsigned long)extended_frames,
+                         (unsigned long)remote_frames,
+                         (unsigned long)speed_frames,
+                         (unsigned long)gear_frames,
+                         (unsigned long)engine_speed_frames,
+                         (unsigned long)boost_frames,
+                         (unsigned long)temperature_frames,
+                         (unsigned long)ecu_response_frames,
+                         (unsigned)status.state,
+                         (unsigned)status.tx_error_counter,
+                         (unsigned)status.rx_error_counter,
+                         (unsigned long)status.tx_failed_count,
+                         (unsigned long)status.rx_missed_count,
+                         (unsigned long)status.rx_overrun_count);
+                for (size_t sample_index = 0; sample_index < sample_count;
+                     sample_index++) {
+                    size_t sample_slot =
+                        (next_sample + CAN_DIAGNOSTIC_SAMPLE_COUNT - sample_count +
+                         sample_index) %
+                        CAN_DIAGNOSTIC_SAMPLE_COUNT;
+                    const uint8_t *data = samples[sample_slot].data;
+                    ESP_LOGI(TAG,
+                             "CAN sample id=0x%08lX ext=%u rtr=%u dlc=%u "
+                             "data=%02X %02X %02X %02X %02X %02X %02X %02X",
+                             (unsigned long)samples[sample_slot].identifier,
+                             samples[sample_slot].extended,
+                             samples[sample_slot].remote,
+                             samples[sample_slot].data_length_code,
+                             data[0], data[1], data[2], data[3],
+                             data[4], data[5], data[6], data[7]);
+                }
+            } else {
+                ESP_LOGE(TAG, "Failed to get CAN status: %s",
+                         esp_err_to_name(status_result));
+            }
+            last_can_diagnostics_us = now_us;
+            rx_frames = 0;
+            standard_frames = 0;
+            extended_frames = 0;
+            remote_frames = 0;
+            speed_frames = 0;
+            gear_frames = 0;
+            engine_speed_frames = 0;
+            boost_frames = 0;
+            temperature_frames = 0;
+            ecu_response_frames = 0;
+            sample_count = 0;
+            next_sample = 0;
+        }
+
         // Do not display stale values as if they were still live.
         if (speed_last_update_us == 0 ||
             now_us - speed_last_update_us > CAN_SIGNAL_DATA_TIMEOUT_US) {
@@ -697,101 +886,128 @@ void canbus_task(void *arg)
             can_data.temperatures_valid = false;
         }
         if (engine_rpm_last_update_us == 0 ||
-            now_us - engine_rpm_last_update_us > MODE22_DATA_TIMEOUT_US) {
+            now_us - engine_rpm_last_update_us > OBD_DATA_TIMEOUT_US) {
             can_data.engine_rpm_valid = false;
         }
         if (gear_last_update_us == 0 ||
-            now_us - gear_last_update_us > MODE22_DATA_TIMEOUT_US) {
+            now_us - gear_last_update_us > OBD_DATA_TIMEOUT_US) {
             can_data.gear_valid = false;
         }
 
         // Advance the scanner if the ECU did not finish its current response.
         if (waiting_for_response && now_us >= response_deadline_us) {
             if (pending_dtc) {
+                ESP_LOGW(TAG, "No DTC response for service 0x%02X",
+                         (unsigned)pending_dtc_mode);
                 set_dtc_category_status(dtc_category_index, CAN_DTC_NO_RESPONSE);
                 pending_dtc = false;
                 waiting_for_response = false;
                 finish_dtc_scan(&dtc_scan_active, &dtc_category_index);
-                next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
-            } else if (!timeout_logged[pending_did_index]) {
-                ESP_LOGW(TAG, "No Mode 22 response for DID 0x%04X", pending_did);
-                timeout_logged[pending_did_index] = true;
+                next_query_us = now_us + OBD_QUERY_INTERVAL_US;
+            } else {
+                if (!timeout_logged[pending_pid_index]) {
+                    ESP_LOGW(TAG, "No OBD response for PID 0x%02X", pending_pid);
+                    timeout_logged[pending_pid_index] = true;
+                }
                 waiting_for_response = false;
-                // Move on to the next DID instead of blocking all live polling.
+                // Move on to the next PID instead of blocking all live polling.
                 next_query_us = now_us;
             }
         }
 
-        // Convert a button/page request into an active scan when the bus is free.
-        if (!waiting_for_response && !dtc_scan_active && take_dtc_scan_request()) {
-            dtc_scan_active = true;
-            dtc_category_index = 0;
-            memset(&dtc_rx, 0, sizeof(dtc_rx));
-            next_query_us = now_us;
-        }
-
-        // Send either the next fault-code request or the next live-data query.
-        if (!waiting_for_response && now_us >= next_query_us) {
-            twai_message_t request = {0};
-            request.identifier = ENGINE_ECU_REQUEST_ID;
-            // DLC is always eight; ISO-TP's first byte says how many bytes matter.
-            request.data_length_code = 8;
-
-            if (dtc_scan_active) {
-                pending_dtc_uds = dtc_category_index == UDS_DTC_CATEGORY_INDEX;
-                if (pending_dtc_uds) {
-                    // UDS ReadDTCInformation: subfunction 0x02, all status bits.
-                    pending_dtc_mode = 0x19;
-                    request.data[0] = 0x03;
-                    request.data[1] = 0x19;
-                    request.data[2] = 0x02;
-                    request.data[3] = 0xFF;
-                } else {
-                    pending_dtc_mode = obd_dtc_modes[dtc_category_index];
-                    // OBD-II service requests contain one service byte.
-                    request.data[0] = 0x01;
-                    request.data[1] = (uint8_t)pending_dtc_mode;
-                }
+        if (!CAN_PASSIVE_DIAGNOSTIC) {
+            // Convert a button/page request into an active scan when the bus is free.
+            if (!waiting_for_response && !dtc_scan_active && take_dtc_scan_request()) {
+                dtc_scan_active = true;
+                dtc_category_index = 0;
                 memset(&dtc_rx, 0, sizeof(dtc_rx));
-
-                if (twai_transmit(&request, 0) == ESP_OK) {
-                    pending_dtc = true;
-                    waiting_for_response = true;
-                    response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
-                } else {
-                    ESP_LOGW(TAG, "Failed to queue DTC request for service 0x%02X",
-                             (unsigned)pending_dtc_mode);
-                    set_dtc_category_status(dtc_category_index, CAN_DTC_NO_RESPONSE);
-                    finish_dtc_scan(&dtc_scan_active, &dtc_category_index);
-                    next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                next_query_us = now_us;
+                if (diagnostic_tx_paused) {
+                    stop_dtc_scan_without_tx(dtc_category_index);
+                    dtc_scan_active = false;
                 }
-            } else {
-                pending_did_index = next_did;
-                pending_did = dids[pending_did_index];
-                next_did = (pending_did_index + 1) % (sizeof(dids) / sizeof(dids[0]));
-                // Cycle through RPM, gear, measured lambda, and target lambda.
-                // Mode 22 request: service 0x22 followed by the two-byte DID.
-                request.data[0] = 0x03;
-                request.data[1] = 0x22;
-                request.data[2] = (uint8_t)(pending_did >> 8);
-                request.data[3] = (uint8_t)pending_did;
+            }
 
-                if (twai_transmit(&request, 0) == ESP_OK) {
-                    waiting_for_response = true;
-                    response_deadline_us = now_us + MODE22_RESPONSE_TIMEOUT_US;
-                    next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+            // Send either the next fault-code request or the next live-data query.
+            if (!diagnostic_tx_paused && !waiting_for_response &&
+                now_us >= next_query_us) {
+                twai_status_info_t tx_status = {0};
+                if (!can_diagnostic_tx_allowed(&tx_status)) {
+                    diagnostic_tx_paused = true;
+                    ESP_LOGE(TAG,
+                             "Pausing ECU requests to protect CAN receive: "
+                             "state=%u tx_err=%u",
+                             (unsigned)tx_status.state,
+                             (unsigned)tx_status.tx_error_counter);
+                    if (dtc_scan_active) {
+                        stop_dtc_scan_without_tx(dtc_category_index);
+                        dtc_scan_active = false;
+                    }
+                    continue;
+                }
+
+                twai_message_t request = {0};
+                request.identifier = OBD_FUNCTIONAL_REQUEST_ID;
+                request.ss = 1;
+                // DLC is always eight; ISO-TP's first byte says how many bytes matter.
+                request.data_length_code = 8;
+
+                if (dtc_scan_active) {
+                    pending_dtc_uds = dtc_category_index == UDS_DTC_CATEGORY_INDEX;
+                    if (pending_dtc_uds) {
+                        request.identifier = ENGINE_ECU_REQUEST_ID;
+                        // UDS ReadDTCInformation: subfunction 0x02, all status bits.
+                        pending_dtc_mode = 0x19;
+                        request.data[0] = 0x03;
+                        request.data[1] = 0x19;
+                        request.data[2] = 0x02;
+                        request.data[3] = 0xFF;
+                    } else {
+                        pending_dtc_mode = obd_dtc_modes[dtc_category_index];
+                        // OBD-II service requests contain one service byte.
+                        request.data[0] = 0x01;
+                        request.data[1] = (uint8_t)pending_dtc_mode;
+                    }
+                    memset(&dtc_rx, 0, sizeof(dtc_rx));
+
+                    if (twai_transmit(&request, 0) == ESP_OK) {
+                        pending_dtc = true;
+                        waiting_for_response = true;
+                        response_deadline_us = now_us + OBD_RESPONSE_TIMEOUT_US;
+                    } else {
+                        ESP_LOGW(TAG, "Failed to queue DTC request for service 0x%02X",
+                                 (unsigned)pending_dtc_mode);
+                        set_dtc_category_status(dtc_category_index, CAN_DTC_NO_RESPONSE);
+                        finish_dtc_scan(&dtc_scan_active, &dtc_category_index);
+                        next_query_us = now_us + OBD_QUERY_INTERVAL_US;
+                    }
                 } else {
-                    ESP_LOGW(TAG, "Failed to queue Mode 22 request for DID 0x%04X", pending_did);
-                    next_query_us = now_us + MODE22_QUERY_INTERVAL_US;
+                    pending_pid_index = next_pid;
+                    pending_pid = pids[pending_pid_index];
+                    next_pid = (next_pid + 1) %
+                               (sizeof(pids) / sizeof(pids[0]));
+                    request.data[0] = 0x02;
+                    request.data[1] = 0x01;
+                    request.data[2] = pending_pid;
+
+                    if (twai_transmit(&request, 0) == ESP_OK) {
+                        waiting_for_response = true;
+                        response_deadline_us = now_us + OBD_RESPONSE_TIMEOUT_US;
+                        next_query_us = now_us + OBD_QUERY_INTERVAL_US;
+                    } else {
+                        ESP_LOGW(TAG, "Failed to queue OBD request for PID 0x%02X",
+                                 pending_pid);
+                        next_query_us = now_us + OBD_QUERY_INTERVAL_US;
+                    }
                 }
             }
         }
 
-        if (lambda_last_update_us == 0 || now_us - lambda_last_update_us > MODE22_DATA_TIMEOUT_US) {
+        if (lambda_last_update_us == 0 || now_us - lambda_last_update_us > OBD_DATA_TIMEOUT_US) {
             can_data.lambda_valid = false;
         }
         if (lambda_target_last_update_us == 0 ||
-            now_us - lambda_target_last_update_us > MODE22_DATA_TIMEOUT_US) {
+            now_us - lambda_target_last_update_us > OBD_DATA_TIMEOUT_US) {
             can_data.lambda_target_valid = false;
         }
     }

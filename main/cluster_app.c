@@ -316,9 +316,19 @@ static void gauge_timer(lv_timer_t *timer)
     update_value_label(ui_label_oil_temp_value, value);
 
     if (displayed_gear_valid) {
-        snprintf(value, sizeof(value), "%u", (unsigned)displayed_gear);
+        if (displayed_gear == 0) {
+            snprintf(value, sizeof(value), "N");
+            lv_obj_set_style_text_color(ui_label_gear_value,
+                                        lv_color_hex(0x00C853), LV_PART_MAIN);
+        } else {
+            snprintf(value, sizeof(value), "%u", (unsigned)displayed_gear);
+            lv_obj_set_style_text_color(ui_label_gear_value,
+                                        lv_color_hex(0xF2F2EF), LV_PART_MAIN);
+        }
     } else {
         snprintf(value, sizeof(value), "--");
+        lv_obj_set_style_text_color(ui_label_gear_value,
+                                    lv_color_hex(0xB6B8BA), LV_PART_MAIN);
     }
     update_value_label(ui_label_gear_value, value);
 
